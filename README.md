@@ -67,9 +67,12 @@ To publish a release, bump `version` in `Cargo.toml`, commit, then tag and push:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-`.github/workflows/release.yml` builds the `.app`, and creates a GitHub Release with the
-zip attached. The tag must match the `Cargo.toml` version. Running the workflow manually
-from the Actions tab builds the app as an artifact without publishing.
+`.github/workflows/release.yml` builds the `.app` and attaches the zip to the GitHub
+Release for that tag, creating the release if needed. Creating the release on github.com
+works too: the zip is attached to it. The tag must match the `Cargo.toml` version.
+
+Running the workflow manually from the Actions tab with a `tag` (re)builds and attaches the
+app to that release; without a tag it only builds a workflow artifact.
 
 The Makefile puts rustup's toolchain first on `PATH`, so a Homebrew `rustc` doesn't get in the way.
 

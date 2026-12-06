@@ -1,18 +1,28 @@
 name: Release
 
-# Push a tag like v0.1.0 to build the macOS app and publish a GitHub Release.
-# Run it manually (workflow_dispatch) to build the app as a workflow artifact
-# without publishing anything.
+# Publishing:
+#   - Push a tag like v0.1.0, or create a release for it on GitHub. Either way
+#     the macOS app is built and attached to the release (created if missing).
+#   - Or run this workflow manually with a `tag` to (re)build and attach the
+#     app to that release, e.g. to fix a release created without assets.
+# Running it manually without a tag only builds the app as a workflow artifact.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.1.0). Leave empty to only build an artifact."
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  # The tag to publish, or empty for an artifact-only build.
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   release:
@@ -20,6 +30,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -29,12 +41,9 @@ jobs:
         id: version
         run: |
           crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag_version="${GITHUB_REF_NAME#v}"
-            if [[ "$tag_version" != "$crate_version" ]]; then
-              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
-              exit 1
-            fi
+          if [[ -n "$TAG" && "${TAG#v}" != "$crate_version" ]]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $crate_version"
+            exit 1
           fi
           echo "version=$crate_version" >> "$GITHUB_OUTPUT"
 
@@ -51,12 +60,12 @@ jobs:
           path: ${{ steps.bundle.outputs.zip }}
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
           ZIP: ${{ steps.bundle.outputs.zip }}
         run: |
-          cat > notes.md <<'NOTES'
+          cat > install.md <<'NOTES'
           ## Install (macOS, Apple silicon)
 
           1. Download the `.zip` below and unzip it.
@@ -65,7 +74,20 @@ jobs:
              (or run `xattr -d com.apple.quarantine "/Applications/Backlog Issue Viewer.app"`).
           4. Click the gear button and enter your Backlog space and API key.
           NOTES
-          gh release create "$GITHUB_REF_NAME" "$ZIP" \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file notes.md \
-            --generate-notes
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # The release already exists (e.g. created on github.com): attach the
+            # app, replacing an older upload, and add install notes once.
+            gh release upload "$TAG" "$ZIP" --clobber
+            body="$(gh release view "$TAG" --json body --jq .body)"
+            if ! grep -q '^## Install' <<< "$body"; then
+              { cat install.md; echo; echo "$body"; } > notes.md
+              gh release edit "$TAG" --notes-file notes.md
+            fi
+          else
+            gh release create "$TAG" "$ZIP" \
+              --verify-tag \
+              --title "$TAG" \
+              --notes-file install.md \
+              --generate-notes
+          fi
