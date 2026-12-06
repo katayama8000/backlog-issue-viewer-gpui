@@ -39,7 +39,9 @@ It downloads the latest release into Applications. Run it again to update.
 | Key              | Action                        |
 | ---------------- | ----------------------------- |
 | ↑ / ↓            | Move the selection            |
-| Enter            | Open the issue in the browser |
+| Enter, ⌘-click   | Open the issue in the browser |
+| Right-click      | Open, copy URL / key, Settings |
+| ⇧⌘C              | Copy the issue URL            |
 | ⌘R               | Sync                          |
 | ⌘,               | Settings                      |
 | ⇧⌘D              | Toggle light / dark mode      |

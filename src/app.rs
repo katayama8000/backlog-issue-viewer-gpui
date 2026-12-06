@@ -6,12 +6,14 @@ use crate::sync::{self, SyncMsg};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, IconName, Theme, ThemeMode, TitleBar, WindowExt as _};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Task, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, hsla,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity,
+    FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu,
+    MenuItem, MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, hsla,
     prelude::FluentBuilder as _, px, rgb, size, uniform_list,
 };
 use std::path::PathBuf;
@@ -23,6 +25,8 @@ actions!(
         SelectPrev,
         SelectNext,
         OpenSelected,
+        CopyUrl,
+        CopyIssueKey,
         SyncNow,
         OpenSettings,
         ToggleDarkMode,
@@ -115,7 +119,33 @@ pub fn run() {
                 KeyBinding::new("ctrl-shift-d", ToggleDarkMode, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-shift-c", CopyUrl, Some(CONTEXT)),
+            ]);
+            cx.set_menus([
+                Menu {
+                    name: "Backlog Issue Viewer".into(),
+                    items: vec![
+                        MenuItem::action("Settings…", OpenSettings),
+                        MenuItem::separator(),
+                        MenuItem::action("Sync", SyncNow),
+                        MenuItem::action("Toggle Dark Mode", ToggleDarkMode),
+                        MenuItem::separator(),
+                        MenuItem::action("Quit Backlog Issue Viewer", Quit),
+                    ],
+                    disabled: false,
+                },
+                Menu {
+                    name: "Issue".into(),
+                    items: vec![
+                        MenuItem::action("Open in Browser", OpenSelected),
+                        MenuItem::action("Copy URL", CopyUrl),
+                        MenuItem::action("Copy Issue Key", CopyIssueKey),
+                    ],
+                    disabled: false,
+                },
+            ]);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -548,15 +578,46 @@ impl IssueViewer {
         cx.notify();
     }
 
+    /// URL of the selected issue. Needs the space, so it tells the user when
+    /// Settings are missing.
+    fn selected_url(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let hit = self.hits.get(self.selected)?;
+        match &self.config {
+            Ok(config) => Some(config.issue_url(&hit.issue_key)),
+            Err(_) => {
+                self.sync_status = "Set your Backlog space in Settings to open issues".into();
+                cx.notify();
+                None
+            }
+        }
+    }
+
     fn open_selected(&mut self, cx: &mut Context<Self>) {
-        let (Some(hit), Ok(config)) = (self.hits.get(self.selected), &self.config) else {
+        let Some(url) = self.selected_url(cx) else {
             return;
         };
-        let url = config.issue_url(&hit.issue_key);
         if let Err(e) = open::that_detached(&url) {
             self.sync_status = format!("Could not open {url}: {e}").into();
             cx.notify();
         }
+    }
+
+    fn copy_url(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.selected_url(cx) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+        self.sync_status = format!("Copied {url}").into();
+        cx.notify();
+    }
+
+    fn copy_issue_key(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.hits.get(self.selected).map(|h| h.issue_key.clone()) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
+        self.sync_status = format!("Copied {key}").into();
+        cx.notify();
     }
 
     fn render_row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
@@ -642,12 +703,33 @@ impl IssueViewer {
                     .truncate()
                     .child(snippet),
             )
+            // ⌘-click or double-click opens the issue in the browser.
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.select(ix, cx);
-                if ev.click_count() >= 2 {
+                if ev.click_count() >= 2 || ev.modifiers().platform {
                     this.open_selected(cx);
                 }
             }))
+            // Right-click selects the row, then shows the context menu.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select(ix, cx)),
+            )
+            .context_menu(|menu, _, _| {
+                menu.menu_with_icon(
+                    "Open in Browser",
+                    IconName::ExternalLink,
+                    Box::new(OpenSelected),
+                )
+                .menu_with_icon("Copy URL", IconName::Copy, Box::new(CopyUrl))
+                .menu("Copy Issue Key", Box::new(CopyIssueKey))
+                .separator()
+                .menu_with_icon(
+                    "Settings…",
+                    IconName::Settings,
+                    Box::new(OpenSettings),
+                )
+            })
             .into_any_element()
     }
 }
@@ -699,6 +781,8 @@ impl Render for IssueViewer {
                 cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
+            .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(cx)))
+            .on_action(cx.listener(|this, _: &CopyIssueKey, _, cx| this.copy_issue_key(cx)))
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.start_sync(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(None, window, cx)
@@ -869,7 +953,9 @@ impl Render for IssueViewer {
                     .text_color(theme.muted_foreground)
                     .child(summary_line)
                     .child(div().truncate().child(self.sync_status.clone()))
-                    .child("↑↓ select · ⏎ open · ⌘R sync · ⌘, settings · ⇧⌘D theme"),
+                    .child(
+                        "↑↓ select · ⏎ / ⌘-click open · right-click menu · ⌘R sync · ⌘, settings",
+                    ),
             )
     }
 }
