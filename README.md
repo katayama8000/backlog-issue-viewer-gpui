@@ -1,0 +1,72 @@
+# backlog-issue-viewer-gpui
+
+A local, cross-project search viewer for Backlog issues, built with [GPUI](https://www.gpui.rs/)
+(via [gpui-kit](https://gpui-kit.com) / gpui-component).
+
+Fetches every issue your API key can see, stores them in SQLite with an FTS5 (trigram)
+full-text index, and searches them instantly with match highlighting.
+
+## Setup
+
+Either set environment variables:
+
+```sh
+export BACKLOG_SPACE=example.backlog.com
+export BACKLOG_API_KEY=xxxxxxxx
+```
+
+or create `~/.config/backlog-issue-viewer/config.toml`:
+
+```toml
+space = "example.backlog.com"
+api_key = "xxxxxxxx"
+```
+
+Then:
+
+```sh
+cargo run --release
+```
+
+Requires Rust 1.91+ (gpui-component depends on `notify` 9). If a Homebrew `rustc` is
+ahead of rustup on your `PATH`, run via rustup's toolchain, e.g.
+`PATH="$(dirname "$(rustup which rustc)"):$PATH" cargo run --release`.
+
+## Development
+
+```sh
+make demo-dev   # rebuild + relaunch on save, using a fake 20k-issue DB (dev/demo.sqlite3)
+make dev        # same, against your real space
+make test       # tests (make test-watch to re-run on save)
+make help       # all targets
+```
+
+The Makefile puts rustup's toolchain first on `PATH`, so a Homebrew `rustc` doesn't get in the way.
+
+## Usage
+
+| Key                 | Action                             |
+| ------------------- | ---------------------------------- |
+| type                | incremental search (AND of terms)  |
+| ↑ / ↓, Ctrl-P / N   | move selection                     |
+| Enter / double-click| open the issue in the browser      |
+| ⌘R / Ctrl-R, Sync   | sync from Backlog                  |
+
+- **Sync is manual.** First sync fetches everything (100 issues per request, sorted by
+  creation). Later syncs fetch only issues updated since the newest `updated` seen
+  (`updatedSince`, day granularity; the last day is re-fetched and upserted).
+- Searched fields: issue key, summary, description, attachment file names.
+- Terms of 3+ characters use the FTS5 trigram index (works for Japanese without word
+  segmentation); 1–2 character terms fall back to `LIKE`.
+- Attachments: metadata only, never downloaded.
+- Comments and Wiki are out of scope (v0).
+
+Data lives in the OS data dir, e.g. `~/Library/Application Support/backlog-issue-viewer/issues.sqlite3`.
+Delete it to force a full re-sync. Override the path with `BACKLOG_VIEWER_DB=/path/to/file.sqlite3`.
+
+## Layout
+
+- `src/backlog.rs` — Backlog REST API v2 client (`/api/v2/issues`, 429 retry)
+- `src/db.rs` — SQLite schema, FTS5 index, search, snippet + highlight ranges
+- `src/sync.rs` — full / incremental sync on a background thread
+- `src/app.rs` — GPUI view: search input, virtualized `uniform_list`, status bar
