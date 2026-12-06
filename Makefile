@@ -5,7 +5,7 @@ export PATH := $(TOOLCHAIN_BIN):$(PATH)
 DEMO_DB  := dev/demo.sqlite3
 DEMO_ENV := BACKLOG_VIEWER_DB=$(DEMO_DB) BACKLOG_SPACE=example.backlog.com BACKLOG_API_KEY=dummy
 
-.PHONY: run dev demo demo-dev demo-db test test-watch release clean help
+.PHONY: run dev demo demo-dev demo-db test test-watch lint release bundle clean help
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-11s %s\n", $$1, $$2}'
@@ -34,9 +34,16 @@ test: ## Run tests
 test-watch: ## Re-run tests on save
 	watchexec -e rs -- cargo test
 
+lint: ## Same checks as CI: format, clippy
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings
+
 release: ## Optimized build (target/release/backlog-issue-viewer)
 	cargo build --release
 
+bundle: release ## Package "Backlog Issue Viewer.app" + zip into dist/
+	scripts/bundle-macos.sh
+
 clean: ## Remove build output and the fake DB
 	cargo clean
-	rm -rf dev
+	rm -rf dev dist

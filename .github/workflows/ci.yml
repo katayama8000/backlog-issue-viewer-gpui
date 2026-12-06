@@ -14,8 +14,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build (macOS arm64)
+  check:
+    name: Format, lint, test
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -34,18 +34,3 @@ jobs:
 
       - name: Test
         run: cargo test
-
-      - name: Build release
-        run: cargo build --release
-
-      - name: Package
-        run: |
-          mkdir -p dist
-          cp target/release/backlog-issue-viewer dist/
-          cp README.md dist/
-          tar -czf backlog-issue-viewer-macos-arm64.tar.gz -C dist .
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: backlog-issue-viewer-macos-arm64
-          path: backlog-issue-viewer-macos-arm64.tar.gz

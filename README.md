@@ -6,6 +6,14 @@ A local, cross-project search viewer for Backlog issues, built with [GPUI](https
 Fetches every issue your API key can see, stores them in SQLite with an FTS5 (trigram)
 full-text index, and searches them instantly with match highlighting.
 
+## Install
+
+Download the latest `.zip` from
+[Releases](https://github.com/katayama8000/backlog-issue-viewer-gpui/releases/latest)
+(macOS, Apple silicon), unzip it and move **Backlog Issue Viewer.app** to Applications.
+The app is not notarized, so open it the first time with right-click → **Open**
+(or `xattr -d com.apple.quarantine "/Applications/Backlog Issue Viewer.app"`).
+
 ## Setup
 
 Click the ⚙ Settings button (or press ⌘,) and enter your space (e.g. `example.backlog.com`)
@@ -45,8 +53,23 @@ ahead of rustup on your `PATH`, run via rustup's toolchain, e.g.
 make demo-dev   # rebuild + relaunch on save, using a fake 20k-issue DB (dev/demo.sqlite3)
 make dev        # same, against your real space
 make test       # tests (make test-watch to re-run on save)
+make lint       # format + clippy, as in CI
+make bundle     # build dist/Backlog Issue Viewer.app and a zip
 make help       # all targets
 ```
+
+### Releasing
+
+CI (`.github/workflows/ci.yml`) runs format, clippy and tests on every push and PR.
+To publish a release, bump `version` in `Cargo.toml`, commit, then tag and push:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` builds the `.app`, and creates a GitHub Release with the
+zip attached. The tag must match the `Cargo.toml` version. Running the workflow manually
+from the Actions tab builds the app as an artifact without publishing.
 
 The Makefile puts rustup's toolchain first on `PATH`, so a Homebrew `rustc` doesn't get in the way.
 

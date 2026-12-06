@@ -1,0 +1,71 @@
+name: Release
+
+# Push a tag like v0.1.0 to build the macOS app and publish a GitHub Release.
+# Run it manually (workflow_dispatch) to build the app as a workflow artifact
+# without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and release (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        id: version
+        run: |
+          crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "$tag_version" != "$crate_version" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
+              exit 1
+            fi
+          fi
+          echo "version=$crate_version" >> "$GITHUB_OUTPUT"
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Bundle .app
+        id: bundle
+        run: echo "zip=$(scripts/bundle-macos.sh '${{ steps.version.outputs.version }}' dist)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: backlog-issue-viewer-macos-arm64
+          path: ${{ steps.bundle.outputs.zip }}
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.bundle.outputs.zip }}
+        run: |
+          cat > notes.md <<'NOTES'
+          ## Install (macOS, Apple silicon)
+
+          1. Download the `.zip` below and unzip it.
+          2. Move **Backlog Issue Viewer.app** to Applications.
+          3. The app is not notarized, so the first time, right-click it and choose **Open**
+             (or run `xattr -d com.apple.quarantine "/Applications/Backlog Issue Viewer.app"`).
+          4. Click the gear button and enter your Backlog space and API key.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" "$ZIP" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --generate-notes
