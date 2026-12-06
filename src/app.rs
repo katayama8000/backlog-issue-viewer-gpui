@@ -660,8 +660,25 @@ impl Render for IssueViewer {
         let count = hits.len();
         let has_query = !self.query(cx).trim().is_empty();
 
+        // Why the app can't sync yet, if it can't: nothing configured, or a broken file.
+        let setup_problem: Option<SharedString> = match &self.config {
+            Ok(_) => None,
+            Err(e) if is_unconfigured(e) => Some(
+                "Backlog space and API key are not set. Add them in Settings to sync your issues."
+                    .into(),
+            ),
+            Err(e) => Some(format!("Your settings could not be read: {e}").into()),
+        };
+        let open_settings_button = |id: &'static str| {
+            Button::new(id)
+                .primary()
+                .icon(IconName::Settings)
+                .label("Open Settings")
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(None, window, cx)))
+        };
+
         let summary_line = if self.total == 0 {
-            "No issues indexed yet — press Sync (⌘R) to fetch from Backlog.".to_string()
+            "No issues yet".to_string()
         } else if has_query {
             format!(
                 "{}{} of {} issues",
@@ -762,20 +779,83 @@ impl Render for IssueViewer {
                             })),
                     ),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    uniform_list("results", count, {
-                        let hits = hits.clone();
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|ix| this.render_row(ix, &hits[ix], cx))
-                                .collect::<Vec<_>>()
+            // Setup banner, shown above existing results. With no results the
+            // empty state below carries the same message instead.
+            .when_some(setup_problem.clone().filter(|_| count > 0), |d, problem| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.warning)
+                        .bg(theme.warning.opacity(0.12))
+                        .child(
+                            gpui_kit::component::Icon::new(IconName::TriangleAlert)
+                                .text_color(theme.warning),
+                        )
+                        .child(div().flex_1().child(problem))
+                        .child(open_settings_button("banner-open-settings")),
+                )
+            })
+            .when(count == 0, |d| {
+                let (title, detail): (SharedString, SharedString) =
+                    if let Some(problem) = setup_problem.clone() {
+                        ("Welcome to Backlog Issue Viewer".into(), problem)
+                    } else if self.total == 0 {
+                        (
+                            "No issues yet".into(),
+                            "Press Sync to download your issues from Backlog.".into(),
+                        )
+                    } else {
+                        (
+                            "No matching issues".into(),
+                            "Try fewer or different words.".into(),
+                        )
+                    };
+                d.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_6()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(div().text_color(theme.muted_foreground).child(detail))
+                        .when(setup_problem.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .mt_2()
+                                    .child(open_settings_button("empty-open-settings")),
+                            )
+                        }),
+                )
+            })
+            .when(count > 0, |d| {
+                d.child(
+                    div().flex_1().min_h_0().child(
+                        uniform_list("results", count, {
+                            let hits = hits.clone();
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|ix| this.render_row(ix, &hits[ix], cx))
+                                    .collect::<Vec<_>>()
+                            })
                         })
-                    })
-                    .track_scroll(&self.scroll)
-                    .size_full(),
-                ),
-            )
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
