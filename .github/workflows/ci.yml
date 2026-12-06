@@ -18,7 +18,7 @@ jobs:
     name: Build (macOS arm64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +45,7 @@ jobs:
           cp README.md dist/
           tar -czf backlog-issue-viewer-macos-arm64.tar.gz -C dist .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: backlog-issue-viewer-macos-arm64
           path: backlog-issue-viewer-macos-arm64.tar.gz
