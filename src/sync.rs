@@ -11,7 +11,7 @@ pub enum SyncMsg {
     Done(Result<usize, String>),
 }
 
-const LAST_UPDATED_KEY: &str = "last_updated";
+pub const LAST_UPDATED_KEY: &str = "last_updated";
 
 /// Runs on a plain thread (blocking HTTP + SQLite); reports through `report`.
 pub fn run(config: Config, db_path: &Path, report: impl Fn(SyncMsg)) {
@@ -21,12 +21,19 @@ pub fn run(config: Config, db_path: &Path, report: impl Fn(SyncMsg)) {
 
 fn sync(config: Config, db_path: &Path, report: &impl Fn(SyncMsg)) -> Result<usize> {
     let mut conn = db::open(db_path)?;
+    // Data from a different space would mix in and confuse the cursor.
+    db::ensure_space(&conn, &config.space, LAST_UPDATED_KEY)?;
     let client = Client::new(config)?;
 
     // `updatedSince` takes a date (yyyy-MM-dd, inclusive), so we re-fetch the
     // last day each time; upserts make that harmless.
-    let since = db::get_meta(&conn, LAST_UPDATED_KEY)?.map(|ts| ts.chars().take(10).collect::<String>());
-    let order = if since.is_some() { Order::UpdatedAsc } else { Order::CreatedAsc };
+    let since =
+        db::get_meta(&conn, LAST_UPDATED_KEY)?.map(|ts| ts.chars().take(10).collect::<String>());
+    let order = if since.is_some() {
+        Order::UpdatedAsc
+    } else {
+        Order::CreatedAsc
+    };
 
     let mut offset = 0;
     let mut max_updated = db::get_meta(&conn, LAST_UPDATED_KEY)?.unwrap_or_default();
@@ -34,10 +41,10 @@ fn sync(config: Config, db_path: &Path, report: &impl Fn(SyncMsg)) -> Result<usi
         let page = client.issues_page(offset, order, since.as_deref())?;
         let n = page.len();
         for issue in &page {
-            if let Some(u) = &issue.updated {
-                if *u > max_updated {
-                    max_updated = u.clone();
-                }
+            if let Some(u) = &issue.updated
+                && *u > max_updated
+            {
+                max_updated = u.clone();
             }
         }
         db::upsert_issues(&mut conn, &page)?;

@@ -113,7 +113,10 @@ impl Client {
             }
             if !status.is_success() {
                 let body = resp.text().unwrap_or_default();
-                bail!("Backlog API returned {status}: {}", body.chars().take(300).collect::<String>());
+                bail!(
+                    "Backlog API returned {status}: {}",
+                    body.chars().take(300).collect::<String>()
+                );
             }
             return resp.json::<Vec<Issue>>().context("decoding issues JSON");
         }

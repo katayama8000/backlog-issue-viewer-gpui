@@ -87,6 +87,24 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+const SPACE_KEY: &str = "space";
+
+/// Make the local data belong to `space`. If it was synced from another
+/// space, drop every issue and the sync cursor so the next sync is a clean
+/// full fetch. Returns true when data was dropped.
+pub fn ensure_space(conn: &Connection, space: &str, cursor_key: &str) -> Result<bool> {
+    let previous = get_meta(conn, SPACE_KEY)?;
+    let changed = previous.as_deref().is_some_and(|p| p != space);
+    if changed {
+        conn.execute_batch("BEGIN; DELETE FROM attachments; DELETE FROM issues; COMMIT;")?;
+        conn.execute("DELETE FROM meta WHERE key = ?1", [cursor_key])?;
+    }
+    if previous.as_deref() != Some(space) {
+        set_meta(conn, SPACE_KEY, space)?;
+    }
+    Ok(changed)
+}
+
 pub fn issue_count(conn: &Connection) -> Result<usize> {
     Ok(conn.query_row("SELECT count(*) FROM issues", [], |r| r.get::<_, i64>(0))? as usize)
 }
@@ -108,7 +126,8 @@ pub fn upsert_issues(conn: &mut Connection, issues: &[Issue]) -> Result<()> {
                 created_user = excluded.created_user, created = excluded.created,
                 updated = excluded.updated, attachment_names = excluded.attachment_names",
         )?;
-        let mut delete_attachments = tx.prepare_cached("DELETE FROM attachments WHERE issue_id = ?1")?;
+        let mut delete_attachments =
+            tx.prepare_cached("DELETE FROM attachments WHERE issue_id = ?1")?;
         let mut insert_attachment = tx.prepare_cached(
             "INSERT OR REPLACE INTO attachments (id, issue_id, name, size, created_user, created)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -213,7 +232,12 @@ pub fn search(conn: &Connection, query: &str) -> Result<SearchResult> {
         args.push(Value::Text(fts_terms.join(" AND ")));
     }
     for t in &like_terms {
-        let pattern = format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let pattern = format!(
+            "%{}%",
+            t.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
         wheres.push(
             "(i.issue_key LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\'
               OR i.description LIKE ? ESCAPE '\\' OR i.attachment_names LIKE ? ESCAPE '\\')"
@@ -270,13 +294,13 @@ const SNIPPET_CHARS: usize = 140;
 fn make_snippet(description: &str, attachment_names: &str, terms: &[String]) -> String {
     let flat: String = description.split_whitespace().collect::<Vec<_>>().join(" ");
     let first = find_ranges(&flat, terms).into_iter().next();
-    if first.is_none() && !terms.is_empty() {
-        if let Some(name) = attachment_names
+    if first.is_none()
+        && !terms.is_empty()
+        && let Some(name) = attachment_names
             .lines()
             .find(|name| !find_ranges(name, terms).is_empty())
-        {
-            return format!("📎 {name}");
-        }
+    {
+        return format!("📎 {name}");
     }
     let start_byte = first.map(|r| r.start).unwrap_or(0);
     // Back up ~30 characters for context.
@@ -360,8 +384,18 @@ mod tests {
         upsert_issues(
             &mut conn,
             &[
-                issue(1, "PROJ-1", "Login page is slow", "Authentication server timeout"),
-                issue(2, "PROJ-2", "Search is slow", "The full-text index is missing"),
+                issue(
+                    1,
+                    "PROJ-1",
+                    "Login page is slow",
+                    "Authentication server timeout",
+                ),
+                issue(
+                    2,
+                    "PROJ-2",
+                    "Search is slow",
+                    "The full-text index is missing",
+                ),
                 issue(3, "OTHER-7", "UI tweak", "move the button"),
             ],
         )
@@ -376,7 +410,13 @@ mod tests {
 
         // Case-insensitive, AND across terms.
         let r = search(&conn, "SEARCH index").unwrap();
-        assert_eq!(r.hits.iter().map(|h| h.issue_key.as_str()).collect::<Vec<_>>(), ["PROJ-2"]);
+        assert_eq!(
+            r.hits
+                .iter()
+                .map(|h| h.issue_key.as_str())
+                .collect::<Vec<_>>(),
+            ["PROJ-2"]
+        );
 
         // Short term → LIKE fallback.
         let r = search(&conn, "UI").unwrap();
@@ -388,13 +428,40 @@ mod tests {
         assert!(r.hits[0].snippet.contains("spec-2.pdf"));
 
         // Upsert updates the index.
-        upsert_issues(&mut conn, &[issue(2, "PROJ-2", "Search is fast now", "fixed")]).unwrap();
+        upsert_issues(
+            &mut conn,
+            &[issue(2, "PROJ-2", "Search is fast now", "fixed")],
+        )
+        .unwrap();
         assert_eq!(search(&conn, "missing").unwrap().hits.len(), 0);
         assert_eq!(search(&conn, "fast").unwrap().hits.len(), 1);
+
+        // Switching space drops the old data and the sync cursor.
+        set_meta(&conn, "last_updated", "2024-01-03T00:00:00Z").unwrap();
+        assert!(!ensure_space(&conn, "a.backlog.com", "last_updated").unwrap());
+        assert!(!ensure_space(&conn, "a.backlog.com", "last_updated").unwrap());
+        assert_eq!(issue_count(&conn).unwrap(), 3);
 
         // Empty query lists everything, newest first.
         let r = search(&conn, "").unwrap();
         assert_eq!(r.hits.len(), 3);
         assert_eq!(r.hits[0].issue_key, "OTHER-7");
+    }
+
+    #[test]
+    fn changing_space_resets_data() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        assert!(!ensure_space(&conn, "a.backlog.com", "last_updated").unwrap());
+        upsert_issues(&mut conn, &[issue(1, "A-1", "first", "x")]).unwrap();
+        set_meta(&conn, "last_updated", "2024-01-01T00:00:00Z").unwrap();
+
+        assert!(ensure_space(&conn, "b.backlog.com", "last_updated").unwrap());
+        assert_eq!(issue_count(&conn).unwrap(), 0);
+        assert_eq!(get_meta(&conn, "last_updated").unwrap(), None);
+        assert_eq!(search(&conn, "first").unwrap().hits.len(), 0);
+        assert_eq!(
+            get_meta(&conn, "space").unwrap().as_deref(),
+            Some("b.backlog.com")
+        );
     }
 }

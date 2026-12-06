@@ -8,14 +8,21 @@ full-text index, and searches them instantly with match highlighting.
 
 ## Setup
 
-Either set environment variables:
+Click the ⚙ Settings button (or press ⌘,) and enter your space (e.g. `example.backlog.com`)
+and API key (Backlog → Personal Settings → API). They are saved to
+`~/.config/backlog-issue-viewer/config.toml` with owner-only permissions (Save rewrites
+the whole file). A pasted URL such as `https://example.backlog.com/projects/FOO` is
+reduced to its host.
+If you press Sync before setting them, the Settings dialog opens with a warning.
+
+Alternatively, set environment variables (these take precedence over the file):
 
 ```sh
 export BACKLOG_SPACE=example.backlog.com
 export BACKLOG_API_KEY=xxxxxxxx
 ```
 
-or create `~/.config/backlog-issue-viewer/config.toml`:
+or write `~/.config/backlog-issue-viewer/config.toml` yourself:
 
 ```toml
 space = "example.backlog.com"
@@ -51,6 +58,8 @@ The Makefile puts rustup's toolchain first on `PATH`, so a Homebrew `rustc` does
 | ↑ / ↓, Ctrl-P / N   | move selection                     |
 | Enter / double-click| open the issue in the browser      |
 | ⌘R / Ctrl-R, Sync   | sync from Backlog                  |
+| ⌘, / Ctrl-,         | open Settings (space, API key)     |
+| ⇧⌘D / Ctrl-Shift-D  | toggle light / dark mode           |
 
 - **Sync is manual.** First sync fetches everything (100 issues per request, sorted by
   creation). Later syncs fetch only issues updated since the newest `updated` seen
@@ -60,9 +69,12 @@ The Makefile puts rustup's toolchain first on `PATH`, so a Homebrew `rustc` does
   segmentation); 1–2 character terms fall back to `LIKE`.
 - Attachments: metadata only, never downloaded.
 - Comments and Wiki are out of scope (v0).
+- Appearance follows the macOS light/dark setting until you toggle it with the sun/moon
+  button; the explicit choice is remembered in `~/.config/backlog-issue-viewer/appearance`.
 
 Data lives in the OS data dir, e.g. `~/Library/Application Support/backlog-issue-viewer/issues.sqlite3`.
-Delete it to force a full re-sync. Override the path with `BACKLOG_VIEWER_DB=/path/to/file.sqlite3`.
+Delete it to force a full re-sync. Switching to a different space clears the local issues
+automatically, so the next sync is a clean full fetch. Override the path with `BACKLOG_VIEWER_DB=/path/to/file.sqlite3`.
 
 ## Layout
 

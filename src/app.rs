@@ -6,27 +6,95 @@ use crate::sync::{self, SyncMsg};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, IconName, Theme, ThemeMode, TitleBar, WindowExt as _};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Task, UniformListScrollHandle,
-    Window, WindowBounds, WindowOptions, actions, div, hsla, prelude::FluentBuilder as _, px,
-    size, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Task, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, hsla,
+    prelude::FluentBuilder as _, px, rgb, size, uniform_list,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 
-actions!(issue_viewer, [SelectPrev, SelectNext, OpenSelected, SyncNow, Quit]);
+actions!(
+    issue_viewer,
+    [
+        SelectPrev,
+        SelectNext,
+        OpenSelected,
+        SyncNow,
+        OpenSettings,
+        ToggleDarkMode,
+        Quit
+    ]
+);
 
 const CONTEXT: &str = "IssueViewer";
 const ROW_HEIGHT: f32 = 58.;
+
+/// Backlog's brand green, plus darker steps (light mode) and lighter steps
+/// (dark mode) for hover / pressed states.
+const BACKLOG_GREEN: u32 = 0x42ce9f;
+const BACKLOG_GREEN_DARKER: u32 = 0x36b88b;
+const BACKLOG_GREEN_DARKEST: u32 = 0x2ea47b;
+const BACKLOG_GREEN_LIGHTER: u32 = 0x5ad8ae;
+const BACKLOG_GREEN_LIGHTEST: u32 = 0x74e0bc;
+
+/// Overlay Backlog green on the active theme. Must run after every theme
+/// mode change, because a change reloads the base theme's colors.
+fn apply_backlog_theme(cx: &mut App) {
+    let green: Hsla = rgb(BACKLOG_GREEN).into();
+    let dark = cx.theme().mode.is_dark();
+    let (hover, active) = if dark {
+        (BACKLOG_GREEN_LIGHTER, BACKLOG_GREEN_LIGHTEST)
+    } else {
+        (BACKLOG_GREEN_DARKER, BACKLOG_GREEN_DARKEST)
+    };
+    Theme::update(cx, |theme| {
+        let c = &mut theme.colors;
+        c.primary = green;
+        c.primary_hover = rgb(hover).into();
+        c.primary_active = rgb(active).into();
+        c.primary_foreground = gpui_kit::white();
+        c.button_primary = c.primary;
+        c.button_primary_hover = c.primary_hover;
+        c.button_primary_active = c.primary_active;
+        c.button_primary_foreground = gpui_kit::white();
+        c.ring = green;
+        c.caret = green;
+        c.link = if dark {
+            green
+        } else {
+            rgb(BACKLOG_GREEN_DARKEST).into()
+        };
+        c.selection = green.opacity(0.3);
+        c.list_active = green.opacity(if dark { 0.18 } else { 0.12 });
+        c.list_active_border = green;
+        if dark {
+            // Soft charcoal instead of the default near-black.
+            c.background = rgb(0x23272e).into();
+            c.list = c.background;
+            c.list_even = c.background;
+            c.title_bar = rgb(0x1e2127).into();
+            c.title_bar_border = rgb(0x30353d).into();
+            c.popover = rgb(0x2b3038).into();
+            c.border = rgb(0x3a4049).into();
+            c.input = rgb(0x464d57).into();
+            c.muted = rgb(0x323842).into();
+            c.secondary = rgb(0x323842).into();
+            c.secondary_hover = rgb(0x3a4049).into();
+            c.list_hover = rgb(0x2c3139).into();
+        }
+    });
+}
 
 pub fn run() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            apply_backlog_theme(cx);
             // Bound after the component defaults so that, inside the search
             // box, up/down move the selection instead of the caret.
             for ctx in [CONTEXT, "Input"] {
@@ -41,6 +109,10 @@ pub fn run() {
                 KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
                 KeyBinding::new("cmd-r", SyncNow, None),
                 KeyBinding::new("ctrl-r", SyncNow, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("ctrl-,", OpenSettings, None),
+                KeyBinding::new("cmd-shift-d", ToggleDarkMode, None),
+                KeyBinding::new("ctrl-shift-d", ToggleDarkMode, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -51,7 +123,8 @@ pub fn run() {
                     size(px(1040.), px(720.)),
                     cx,
                 ))),
-                ..Default::default()
+                // Draw our own title bar so it follows the light/dark theme.
+                ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| IssueViewer::new(window, cx))
@@ -59,6 +132,11 @@ pub fn run() {
             .expect("failed to open window");
             cx.activate(true);
         });
+}
+
+/// True for the "nothing configured yet" error, as opposed to a broken config file.
+fn is_unconfigured(error: &str) -> bool {
+    error.starts_with("Not configured")
 }
 
 pub struct IssueViewer {
@@ -74,6 +152,9 @@ pub struct IssueViewer {
     /// Increments per query so stale results are dropped.
     search_generation: u64,
 
+    /// Explicit light/dark choice; `None` follows the system appearance.
+    appearance: Option<ThemeMode>,
+
     total: usize,
     syncing: bool,
     sync_status: SharedString,
@@ -86,23 +167,30 @@ impl IssueViewer {
             InputState::new(window, cx)
                 .placeholder("Search issues (key, summary, description, attachment names)…")
         });
-        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
-            InputEvent::Change => this.search(cx),
-            InputEvent::PressEnter { .. } => this.open_selected(cx),
-            _ => {}
-        })
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => this.search(cx),
+                InputEvent::PressEnter { .. } => this.open_selected(cx),
+                _ => {}
+            },
+        )
         .detach();
         input.update(cx, |state, cx| state.focus(window, cx));
 
         let db_path = std::env::var_os("BACKLOG_VIEWER_DB")
             .map(PathBuf::from)
             .unwrap_or_else(|| config::data_dir().join("issues.sqlite3"));
-        let config = Config::load().map_err(|e| e.to_string());
+        let config = Config::load().map_err(|e| format!("{e:#}"));
         let mut this = Self {
             input,
             sync_status: match &config {
                 Ok(c) => format!("Space: {}", c.space).into(),
-                Err(e) => e.clone().into(),
+                Err(e) if is_unconfigured(e) => {
+                    "Not configured: open Settings (⌘,) to set your space and API key".into()
+                }
+                Err(e) => format!("Settings could not be read: {e}").into(),
             },
             config,
             db_path,
@@ -112,12 +200,51 @@ impl IssueViewer {
             scroll: UniformListScrollHandle::new(),
             search_task: Task::ready(()),
             search_generation: 0,
+            appearance: None,
             total: 0,
             syncing: false,
             _sync_task: None,
         };
+        this.appearance = config::load_appearance().map(|dark| {
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        });
+        this.apply_appearance(window, cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.appearance.is_none() {
+                this.apply_appearance(window, cx);
+            }
+        })
+        .detach();
+
         this.search(cx);
         this
+    }
+
+    fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self
+            .appearance
+            .unwrap_or_else(|| ThemeMode::from(window.appearance()));
+        Theme::change(mode, Some(window), cx);
+        apply_backlog_theme(cx);
+        cx.notify();
+    }
+
+    /// Flip light/dark and remember the choice (so it no longer follows the system).
+    fn toggle_dark_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = if cx.theme().mode.is_dark() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.appearance = Some(mode);
+        if let Err(e) = config::save_appearance(mode.is_dark()) {
+            self.sync_status = format!("Could not save appearance: {e:#}").into();
+        }
+        self.apply_appearance(window, cx);
     }
 
     fn query(&self, cx: &App) -> String {
@@ -158,15 +285,27 @@ impl IssueViewer {
         });
     }
 
-    fn start_sync(&mut self, cx: &mut Context<Self>) {
+    fn start_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.syncing {
             return;
         }
         let config = match &self.config {
             Ok(c) => c.clone(),
-            Err(e) => {
-                self.sync_status = e.clone().into();
+            Err(reason) => {
+                let (notice, status) = if is_unconfigured(reason) {
+                    (
+                        "Cannot sync: set your Backlog space and API key first.".to_string(),
+                        "Cannot sync: space and API key are not set".to_string(),
+                    )
+                } else {
+                    (
+                        format!("Cannot sync: your settings could not be read. {reason}"),
+                        format!("Cannot sync: settings could not be read: {reason}"),
+                    )
+                };
+                self.sync_status = status.into();
                 cx.notify();
+                self.open_settings(Some(notice.into()), window, cx);
                 return;
             }
         };
@@ -187,7 +326,8 @@ impl IssueViewer {
                     .update(cx, |this, cx| {
                         match msg {
                             SyncMsg::Progress { fetched } => {
-                                this.sync_status = format!("Syncing… {fetched} issues fetched").into();
+                                this.sync_status =
+                                    format!("Syncing… {fetched} issues fetched").into();
                             }
                             SyncMsg::Done(result) => {
                                 this.syncing = false;
@@ -208,12 +348,203 @@ impl IssueViewer {
         }));
     }
 
+    /// `notice` is shown at the top of the dialog, e.g. why it was opened.
+    fn open_settings(
+        &mut self,
+        notice: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.config.as_ref().ok();
+        let space_value = current.map(|c| c.space.clone()).unwrap_or_default();
+        let key_value = current.map(|c| c.api_key.clone()).unwrap_or_default();
+        let space = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("example.backlog.com")
+                .default_value(space_value)
+        });
+        let api_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Backlog API key")
+                .default_value(key_value)
+        });
+        let error: Entity<Option<SharedString>> = cx.new(|_| None);
+        let viewer = cx.entity().downgrade();
+        let first_build = std::cell::Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first_build.replace(false) {
+                space.update(cx, |s, cx| s.focus(window, cx));
+            }
+            let theme = cx.theme();
+            let muted = theme.muted_foreground;
+            let danger = theme.danger;
+            let warning = theme.warning;
+            let label = |text: &'static str| div().text_sm().font_weight(FontWeight::MEDIUM).child(text);
+
+            let save = {
+                let (space, api_key, error, viewer) =
+                    (space.clone(), api_key.clone(), error.clone(), viewer.clone());
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let config = Config::normalized(
+                        space.read(cx).value().to_string(),
+                        api_key.read(cx).value().to_string(),
+                    );
+                    let show_error = |message: SharedString, cx: &mut App| {
+                        error.update(cx, |slot, cx| {
+                            *slot = Some(message);
+                            cx.notify();
+                        });
+                    };
+                    if let Err(problem) = config.validate() {
+                        show_error(problem.into(), cx);
+                        return;
+                    }
+                    let Some(viewer) = viewer.upgrade() else { return };
+                    let (syncing, old_space) = {
+                        let this = viewer.read(cx);
+                        (this.syncing, this.config.as_ref().ok().map(|c| c.space.clone()))
+                    };
+                    let space_changed = old_space.as_deref() != Some(config.space.as_str());
+                    if syncing && space_changed {
+                        show_error("Wait for the sync to finish before changing the space".into(), cx);
+                        return;
+                    }
+                    if let Err(e) = config.save() {
+                        show_error(format!("{e:#}").into(), cx);
+                        return;
+                    }
+                    viewer.update(cx, |this, cx| {
+                        this.sync_status = format!("Settings saved. Space: {}", config.space).into();
+                        if space_changed {
+                            this.switch_space(config.space.clone(), cx);
+                        }
+                        this.config = Ok(config);
+                        cx.notify();
+                    });
+                    window.close_dialog(cx);
+                }
+            };
+
+            dialog
+                .title("Settings")
+                .w(px(460.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .when_some(notice.clone(), |d, notice| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(warning)
+                                    .bg(warning.opacity(0.12))
+                                    .text_sm()
+                                    .child(gpui_kit::component::Icon::new(IconName::TriangleAlert).text_color(warning))
+                                    .child(notice),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(label("Space"))
+                                .child(Input::new(&space))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Host name, e.g. example.backlog.com or example.backlog.jp"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(label("API key"))
+                                .child(Input::new(&api_key))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Create one in Backlog: Personal Settings → API"),
+                                ),
+                        )
+                        .when(config::env_overrides(), |d| {
+                            d.child(div().text_xs().text_color(muted).child(
+                                "Note: BACKLOG_SPACE / BACKLOG_API_KEY are set. The fields show their values, Save writes \
+                                 them to the config file, and the variables still take precedence on the next launch.",
+                            ))
+                        })
+                        .children(
+                            error
+                                .read(cx)
+                                .clone()
+                                .map(|e| div().text_xs().text_color(danger).child(e)),
+                        ),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-cancel")
+                                .outline()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("settings-save")
+                                .primary()
+                                .label("Save")
+                                .on_click(save),
+                        ),
+                )
+        });
+    }
+
+    /// Drop issues synced from a different space (off the UI thread), then refresh.
+    fn switch_space(&mut self, space: String, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let work = cx.background_spawn(async move {
+            let conn = db::open(&db_path)?;
+            db::ensure_space(&conn, &space, sync::LAST_UPDATED_KEY)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(true) => this.sync_status =
+                        "Space changed: local issues cleared. Press Sync to fetch the new space."
+                            .into(),
+                    Ok(false) => {}
+                    Err(e) => this.sync_status = format!("Could not switch space: {e:#}").into(),
+                }
+                this.search(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.hits.is_empty() {
             return;
         }
         self.selected = ix.min(self.hits.len() - 1);
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -253,7 +584,18 @@ impl IssueViewer {
             .gap_0p5()
             .border_b_1()
             .border_color(theme.border)
-            .when(selected, |d| d.bg(theme.list_active))
+            .relative()
+            .when(selected, |d| {
+                d.bg(theme.list_active).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(theme.list_active_border),
+                )
+            })
             .when(!selected, |d| d.hover(|d| d.bg(theme.list_hover)))
             .cursor_pointer()
             .child(
@@ -286,7 +628,9 @@ impl IssueViewer {
                                         .child(hit.status.clone()),
                                 )
                             })
-                            .when(!hit.issue_type.is_empty(), |d| d.child(hit.issue_type.clone()))
+                            .when(!hit.issue_type.is_empty(), |d| {
+                                d.child(hit.issue_type.clone())
+                            })
                             .when(!hit.assignee.is_empty(), |d| d.child(hit.assignee.clone()))
                             .child(updated),
                     ),
@@ -311,6 +655,7 @@ impl IssueViewer {
 impl Render for IssueViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let hits = self.hits.clone();
         let count = hits.len();
         let has_query = !self.query(cx).trim().is_empty();
@@ -333,15 +678,37 @@ impl Render for IssueViewer {
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
                 this.select(this.selected.saturating_sub(1), cx)
             }))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
-            .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.start_sync(cx)))
+            .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.start_sync(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(None, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleDarkMode, window, cx| {
+                    this.toggle_dark_mode(window, cx)
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_sm()
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child("Backlog Issue Viewer"),
+                ),
+            )
             .child(
                 div()
                     .flex()
@@ -350,13 +717,49 @@ impl Render for IssueViewer {
                     .p_3()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().flex_1().child(Input::new(&self.input).cleanable(true)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.input).cleanable(true)),
+                    )
                     .child(
                         Button::new("sync")
                             .primary()
+                            .icon(IconName::RefreshCw)
                             .label(if self.syncing { "Syncing" } else { "Sync" })
                             .loading(self.syncing)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
+                            .tooltip("Sync from Backlog (⌘R)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start_sync(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("appearance")
+                            .ghost()
+                            .icon(if is_dark {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            })
+                            .tooltip(if is_dark {
+                                "Light mode (⇧⌘D)"
+                            } else {
+                                "Dark mode (⇧⌘D)"
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_dark_mode(window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .icon(IconName::Settings)
+                            .tooltip("Settings (⌘,)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(None, window, cx)
+                            })),
                     ),
             )
             .child(
@@ -386,7 +789,7 @@ impl Render for IssueViewer {
                     .text_color(theme.muted_foreground)
                     .child(summary_line)
                     .child(div().truncate().child(self.sync_status.clone()))
-                    .child("↑↓ select · ⏎ open · ⌘R sync"),
+                    .child("↑↓ select · ⏎ open · ⌘R sync · ⌘, settings · ⇧⌘D theme"),
             )
     }
 }
