@@ -65,6 +65,10 @@ Delete the database file to force a full re-sync.
 - `.github/workflows/ci.yml` runs format check, clippy and tests on every push and PR.
 - `.github/workflows/release.yml` builds the `.app` and attaches the zip to the GitHub
   Release for a `v*` tag, creating the release if needed.
+- `install.sh` (used by the README's `curl | bash` install) downloads the latest
+  release's `*macos-arm64.zip` into `/Applications` (`INSTALL_DIR` overrides). Files
+  fetched with curl get no quarantine attribute, so Gatekeeper does not block the
+  unnotarized app. Keep the asset name ending in `macos-arm64.zip`.
 
 To release, bump `version` in `Cargo.toml`, commit, then either push a tag:
 

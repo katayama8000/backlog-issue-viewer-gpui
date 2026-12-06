@@ -68,11 +68,15 @@ jobs:
           cat > install.md <<'NOTES'
           ## Install (macOS, Apple silicon)
 
-          1. Download the `.zip` below and unzip it.
-          2. Move **Backlog Issue Viewer.app** to Applications.
-          3. The app is not notarized, so the first time, right-click it and choose **Open**
-             (or run `xattr -d com.apple.quarantine "/Applications/Backlog Issue Viewer.app"`).
-          4. Click the gear button and enter your Backlog space and API key.
+          Run this in Terminal (installs into Applications, run again to update):
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/katayama8000/backlog-issue-viewer-gpui/main/install.sh | bash
+          ```
+
+          Or download the `.zip` below, unzip it and move **Backlog Issue Viewer.app** to
+          Applications. The app is not notarized, so macOS blocks the first launch: close the
+          warning, then click **Open Anyway** in System Settings → Privacy & Security.
           NOTES
 
           if gh release view "$TAG" > /dev/null 2>&1; then
