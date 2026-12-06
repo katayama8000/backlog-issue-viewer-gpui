@@ -16,6 +16,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, hsla,
     prelude::FluentBuilder as _, px, rgb, size, uniform_list,
 };
+use gpui_kit::{FocusHandle, Focusable as _, KeyDownEvent};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,6 +31,12 @@ actions!(
         SyncNow,
         OpenSettings,
         ToggleDarkMode,
+        FocusSearch,
+        FocusList,
+        FocusNext,
+        FocusPrev,
+        ToolbarLeft,
+        ToolbarRight,
         Quit
     ]
 );
@@ -48,6 +55,10 @@ fn version_label() -> String {
         format!("v{version}")
     }
 }
+/// Key context of the result list while it has keyboard focus.
+const LIST_CONTEXT: &str = "IssueList";
+/// Key context of the Sync / theme / Settings buttons.
+const TOOLBAR_CONTEXT: &str = "Toolbar";
 const ROW_HEIGHT: f32 = 58.;
 
 /// Backlog's brand green, plus darker steps (light mode) and lighter steps
@@ -114,16 +125,33 @@ pub fn run() {
             apply_backlog_theme(cx);
             // Bound after the component defaults so that, inside the search
             // box, up/down move the selection instead of the caret.
+            // Keyboard focus moves between the search box, the toolbar buttons
+            // and the result list. Bound after the component defaults so these
+            // win inside the search box (e.g. down leaves it instead of moving
+            // the caret, tab moves focus instead of indenting).
+            cx.bind_keys([
+                // Result list.
+                KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
+                KeyBinding::new("down", SelectNext, Some(LIST_CONTEXT)),
+                KeyBinding::new("ctrl-p", SelectPrev, Some(LIST_CONTEXT)),
+                KeyBinding::new("ctrl-n", SelectNext, Some(LIST_CONTEXT)),
+                KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
+                KeyBinding::new("escape", FocusSearch, Some(LIST_CONTEXT)),
+                // Search box.
+                KeyBinding::new("down", FocusList, Some("Input")),
+                KeyBinding::new("ctrl-n", FocusList, Some("Input")),
+                // Toolbar buttons (Enter / Space press the focused button).
+                KeyBinding::new("left", ToolbarLeft, Some(TOOLBAR_CONTEXT)),
+                KeyBinding::new("right", ToolbarRight, Some(TOOLBAR_CONTEXT)),
+                KeyBinding::new("down", FocusList, Some(TOOLBAR_CONTEXT)),
+            ]);
             for ctx in [CONTEXT, "Input"] {
                 cx.bind_keys([
-                    KeyBinding::new("up", SelectPrev, Some(ctx)),
-                    KeyBinding::new("down", SelectNext, Some(ctx)),
-                    KeyBinding::new("ctrl-p", SelectPrev, Some(ctx)),
-                    KeyBinding::new("ctrl-n", SelectNext, Some(ctx)),
+                    KeyBinding::new("tab", FocusNext, Some(ctx)),
+                    KeyBinding::new("shift-tab", FocusPrev, Some(ctx)),
                 ]);
             }
             cx.bind_keys([
-                KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
                 KeyBinding::new("cmd-r", SyncNow, None),
                 KeyBinding::new("ctrl-r", SyncNow, None),
                 KeyBinding::new("cmd-,", OpenSettings, None),
@@ -202,6 +230,53 @@ pub struct IssueViewer {
     syncing: bool,
     sync_status: SharedString,
     _sync_task: Option<Task<()>>,
+
+    /// Keyboard focus targets, besides the search box.
+    list_focus: FocusHandle,
+    sync_focus: FocusHandle,
+    theme_focus: FocusHandle,
+    settings_focus: FocusHandle,
+}
+
+/// Where keyboard focus can be, in Tab order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FocusTarget {
+    Search,
+    Sync,
+    Theme,
+    Settings,
+    List,
+}
+
+impl FocusTarget {
+    const ORDER: [FocusTarget; 5] = [
+        FocusTarget::Search,
+        FocusTarget::Sync,
+        FocusTarget::Theme,
+        FocusTarget::Settings,
+        FocusTarget::List,
+    ];
+
+    /// The next (`step = 1`) or previous (`step = -1`) target, wrapping around.
+    fn step(self, step: isize) -> Self {
+        let len = Self::ORDER.len() as isize;
+        let ix = Self::ORDER.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        Self::ORDER[(ix + step).rem_euclid(len) as usize]
+    }
+
+    /// Left / right within the top row (search box and buttons), not wrapping.
+    fn toolbar_step(self, step: isize) -> Self {
+        const ROW: [FocusTarget; 4] = [
+            FocusTarget::Search,
+            FocusTarget::Sync,
+            FocusTarget::Theme,
+            FocusTarget::Settings,
+        ];
+        let Some(ix) = ROW.iter().position(|t| *t == self) else {
+            return self;
+        };
+        ROW[(ix as isize + step).clamp(0, ROW.len() as isize - 1) as usize]
+    }
 }
 
 impl IssueViewer {
@@ -247,6 +322,10 @@ impl IssueViewer {
             total: 0,
             syncing: false,
             _sync_task: None,
+            list_focus: cx.focus_handle(),
+            sync_focus: cx.focus_handle(),
+            theme_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
         };
         this.appearance = config::load_appearance().map(|dark| {
             if dark {
@@ -581,6 +660,29 @@ impl IssueViewer {
         .detach();
     }
 
+    fn focus_handle_of(&self, target: FocusTarget, cx: &App) -> FocusHandle {
+        match target {
+            FocusTarget::Search => self.input.read(cx).focus_handle(cx),
+            FocusTarget::Sync => self.sync_focus.clone(),
+            FocusTarget::Theme => self.theme_focus.clone(),
+            FocusTarget::Settings => self.settings_focus.clone(),
+            FocusTarget::List => self.list_focus.clone(),
+        }
+    }
+
+    fn focused_target(&self, window: &Window, cx: &App) -> FocusTarget {
+        FocusTarget::ORDER
+            .into_iter()
+            .find(|t| self.focus_handle_of(*t, cx).contains_focused(window, cx))
+            .unwrap_or(FocusTarget::Search)
+    }
+
+    fn focus(&mut self, target: FocusTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.focus_handle_of(target, cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.hits.is_empty() {
             return;
@@ -633,7 +735,13 @@ impl IssueViewer {
         cx.notify();
     }
 
-    fn render_row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        ix: usize,
+        hit: &Hit,
+        list_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let selected = ix == self.selected;
         let mark = HighlightStyle {
@@ -659,7 +767,9 @@ impl IssueViewer {
             .border_b_1()
             .border_color(theme.border)
             .relative()
-            .when(selected, |d| {
+            // The selection is shown only while the list has keyboard focus, so
+            // it never looks like the search box and the list are both active.
+            .when(selected && list_focused, |d| {
                 d.bg(theme.list_active).child(
                     div()
                         .absolute()
@@ -717,8 +827,9 @@ impl IssueViewer {
                     .child(snippet),
             )
             // ⌘-click or double-click opens the issue in the browser.
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
+                this.focus(FocusTarget::List, window, cx);
                 if ev.click_count() >= 2 || ev.modifiers().platform {
                     this.open_selected(cx);
                 }
@@ -726,7 +837,10 @@ impl IssueViewer {
             // Right-click selects the row, then shows the context menu.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select(ix, cx)),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.select(ix, cx);
+                    this.focus(FocusTarget::List, window, cx);
+                }),
             )
             .context_menu(|menu, _, _| {
                 menu.menu_with_icon(
@@ -787,8 +901,43 @@ impl Render for IssueViewer {
 
         div()
             .key_context(CONTEXT)
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                this.select(this.selected.saturating_sub(1), cx)
+            .on_action(cx.listener(|this, _: &SelectPrev, window, cx| {
+                // Up from the first issue moves to the search box.
+                if this.selected == 0 {
+                    this.focus(FocusTarget::Search, window, cx);
+                } else {
+                    this.select(this.selected - 1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.focus(FocusTarget::Search, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
+                if !this.hits.is_empty() {
+                    this.focus(FocusTarget::List, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                let mut next = this.focused_target(window, cx).step(1);
+                if next == FocusTarget::List && this.hits.is_empty() {
+                    next = next.step(1);
+                }
+                this.focus(next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
+                let mut prev = this.focused_target(window, cx).step(-1);
+                if prev == FocusTarget::List && this.hits.is_empty() {
+                    prev = prev.step(-1);
+                }
+                this.focus(prev, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToolbarLeft, window, cx| {
+                let target = this.focused_target(window, cx).toolbar_step(-1);
+                this.focus(target, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToolbarRight, window, cx| {
+                let target = this.focused_target(window, cx).toolbar_step(1);
+                this.focus(target, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
@@ -859,43 +1008,51 @@ impl Render for IssueViewer {
                             .child(Input::new(&self.input).cleanable(true)),
                     )
                     .child(
-                        Button::new("sync")
-                            .primary()
-                            .icon(IconName::RefreshCw)
-                            .label(if self.syncing { "Syncing" } else { "Sync" })
-                            .loading(self.syncing)
-                            .tooltip("Sync from Backlog (⌘R)")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.start_sync(window, cx)),
+                        div()
+                            .key_context(TOOLBAR_CONTEXT)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("sync")
+                                    .track_focus(&self.sync_focus)
+                                    .primary()
+                                    .icon(IconName::RefreshCw)
+                                    .label(if self.syncing { "Syncing" } else { "Sync" })
+                                    .loading(self.syncing)
+                                    .tooltip("Sync from Backlog (⌘R)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_sync(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("appearance")
+                                    .track_focus(&self.theme_focus)
+                                    .ghost()
+                                    .icon(if is_dark {
+                                        IconName::Sun
+                                    } else {
+                                        IconName::Moon
+                                    })
+                                    .tooltip(if is_dark {
+                                        "Light mode (⇧⌘D)"
+                                    } else {
+                                        "Dark mode (⇧⌘D)"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_dark_mode(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings")
+                                    .track_focus(&self.settings_focus)
+                                    .ghost()
+                                    .icon(IconName::Settings)
+                                    .tooltip("Settings (⌘,)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(None, window, cx)
+                                    })),
                             ),
-                    )
-                    .child(
-                        Button::new("appearance")
-                            .ghost()
-                            .icon(if is_dark {
-                                IconName::Sun
-                            } else {
-                                IconName::Moon
-                            })
-                            .tooltip(if is_dark {
-                                "Light mode (⇧⌘D)"
-                            } else {
-                                "Dark mode (⇧⌘D)"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_dark_mode(window, cx)
-                                }),
-                            ),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .ghost()
-                            .icon(IconName::Settings)
-                            .tooltip("Settings (⌘,)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(None, window, cx)
-                            })),
                     ),
             )
             // Setup banner, shown above existing results. With no results the
@@ -961,18 +1118,43 @@ impl Render for IssueViewer {
             })
             .when(count > 0, |d| {
                 d.child(
-                    div().flex_1().min_h_0().child(
-                        uniform_list("results", count, {
-                            let hits = hits.clone();
-                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .map(|ix| this.render_row(ix, &hits[ix], cx))
-                                    .collect::<Vec<_>>()
+                    div()
+                        .track_focus(&self.list_focus)
+                        .key_context(LIST_CONTEXT)
+                        // Typing while the list is focused goes to the search box.
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            let m = &ev.keystroke.modifiers;
+                            let Some(text) = ev.keystroke.key_char.clone() else {
+                                return;
+                            };
+                            if m.platform || m.control || text.chars().any(char::is_control) {
+                                return;
+                            }
+                            this.focus(FocusTarget::Search, window, cx);
+                            this.input
+                                .update(cx, |input, cx| input.insert(text, window, cx));
+                            this.search(cx);
+                            cx.stop_propagation();
+                        }))
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            uniform_list("results", count, {
+                                let hits = hits.clone();
+                                cx.processor(
+                                    move |this, range: std::ops::Range<usize>, window, cx| {
+                                        let list_focused = this.list_focus.is_focused(window);
+                                        range
+                                            .map(|ix| {
+                                                this.render_row(ix, &hits[ix], list_focused, cx)
+                                            })
+                                            .collect::<Vec<_>>()
+                                    },
+                                )
                             })
-                        })
-                        .track_scroll(&self.scroll)
-                        .size_full(),
-                    ),
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                        ),
                 )
             })
             .child(
@@ -989,8 +1171,30 @@ impl Render for IssueViewer {
                     .child(summary_line)
                     .child(div().truncate().child(self.sync_status.clone()))
                     .child(
-                        "↑↓ select · ⏎ / ⌘-click open · right-click menu · ⌘R sync · ⌘, settings",
+                        "↑↓ move · ⇥ next control · ⏎ / ⌘-click open · right-click menu · ⌘R sync",
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FocusTarget::{self, *};
+
+    #[test]
+    fn tab_order_wraps() {
+        assert_eq!(Search.step(1), Sync);
+        assert_eq!(Settings.step(1), List);
+        assert_eq!(List.step(1), Search);
+        assert_eq!(Search.step(-1), List);
+    }
+
+    #[test]
+    fn toolbar_arrows_stay_in_the_top_row() {
+        assert_eq!(Search.toolbar_step(1), Sync);
+        assert_eq!(Sync.toolbar_step(-1), Search);
+        assert_eq!(Settings.toolbar_step(1), Settings);
+        assert_eq!(Search.toolbar_step(-1), Search);
+        assert_eq!(FocusTarget::List.toolbar_step(1), FocusTarget::List);
     }
 }

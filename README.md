@@ -38,8 +38,11 @@ It downloads the latest release into Applications. Run it again to update.
 
 | Key              | Action                        |
 | ---------------- | ----------------------------- |
-| ↑ / ↓            | Move the selection            |
-| Enter, ⌘-click   | Open the issue in the browser |
+| ↑ / ↓            | Move the selection; ↑ on the first issue goes to search, ↓ from search goes to the list |
+| Tab / ⇧Tab       | Move between search, Sync, theme, Settings and the list |
+| ← / →            | Move between the buttons at the top |
+| Esc              | Back to search from the list  |
+| Enter, ⌘-click   | Open the issue (Enter / Space press a focused button) |
 | Right-click      | Open, copy URL / key, Settings |
 | ⇧⌘C              | Copy the issue URL            |
 | ⌘R               | Sync                          |
