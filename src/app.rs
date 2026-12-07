@@ -816,23 +816,33 @@ impl Render for IssueViewer {
                     div()
                         .flex_1()
                         .flex()
-                        .justify_center()
+                        .items_center()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .gap_1p5()
-                        .items_center()
+                        .child(div().flex_1())
                         .child("Backlog Issue Viewer")
-                        .when(IS_DEV_BUILD, |d| {
-                            d.child(
-                                div()
-                                    .px_1p5()
-                                    .rounded_sm()
-                                    .bg(theme.warning)
-                                    .text_color(theme.warning_foreground)
-                                    .child("DEV"),
-                            )
-                        }),
+                        // Version at the top right, with a badge on dev builds.
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .justify_end()
+                                .items_center()
+                                .gap_1p5()
+                                .pr_3()
+                                .when(IS_DEV_BUILD, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded_sm()
+                                            .bg(theme.warning)
+                                            .text_color(theme.warning_foreground)
+                                            .child("DEV"),
+                                    )
+                                })
+                                .child(version_label()),
+                        ),
                 ),
             )
             .child(
@@ -980,8 +990,7 @@ impl Render for IssueViewer {
                     .child(div().truncate().child(self.sync_status.clone()))
                     .child(
                         "↑↓ select · ⏎ / ⌘-click open · right-click menu · ⌘R sync · ⌘, settings",
-                    )
-                    .child(version_label()),
+                    ),
             )
     }
 }
