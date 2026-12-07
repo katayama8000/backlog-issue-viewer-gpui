@@ -152,15 +152,21 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 const SPACE_KEY: &str = "space";
 
+pub fn delete_meta(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+    Ok(())
+}
+
 /// Make the local data belong to `space`. If it was synced from another
-/// space, drop every issue and the sync cursor so the next sync is a clean
+/// space, drop every issue and all sync state so the next sync is a clean
 /// full fetch. Returns true when data was dropped.
-pub fn ensure_space(conn: &Connection, space: &str, cursor_key: &str) -> Result<bool> {
+pub fn ensure_space(conn: &Connection, space: &str) -> Result<bool> {
     let previous = get_meta(conn, SPACE_KEY)?;
     let changed = previous.as_deref().is_some_and(|p| p != space);
     if changed {
-        conn.execute_batch("BEGIN; DELETE FROM attachments; DELETE FROM issues; COMMIT;")?;
-        conn.execute("DELETE FROM meta WHERE key = ?1", [cursor_key])?;
+        conn.execute_batch(
+            "BEGIN; DELETE FROM attachments; DELETE FROM issues; DELETE FROM meta; COMMIT;",
+        )?;
     }
     if previous.as_deref() != Some(space) {
         set_meta(conn, SPACE_KEY, space)?;
@@ -501,8 +507,8 @@ mod tests {
 
         // Switching space drops the old data and the sync cursor.
         set_meta(&conn, "last_updated", "2024-01-03T00:00:00Z").unwrap();
-        assert!(!ensure_space(&conn, "a.backlog.com", "last_updated").unwrap());
-        assert!(!ensure_space(&conn, "a.backlog.com", "last_updated").unwrap());
+        assert!(!ensure_space(&conn, "a.backlog.com").unwrap());
+        assert!(!ensure_space(&conn, "a.backlog.com").unwrap());
         assert_eq!(issue_count(&conn).unwrap(), 3);
 
         // Empty query lists everything, newest first.
@@ -576,11 +582,11 @@ mod tests {
     #[test]
     fn changing_space_resets_data() {
         let mut conn = open(Path::new(":memory:")).unwrap();
-        assert!(!ensure_space(&conn, "a.backlog.com", "last_updated").unwrap());
+        assert!(!ensure_space(&conn, "a.backlog.com").unwrap());
         upsert_issues(&mut conn, &[issue(1, "A-1", "first", "x")]).unwrap();
         set_meta(&conn, "last_updated", "2024-01-01T00:00:00Z").unwrap();
 
-        assert!(ensure_space(&conn, "b.backlog.com", "last_updated").unwrap());
+        assert!(ensure_space(&conn, "b.backlog.com").unwrap());
         assert_eq!(issue_count(&conn).unwrap(), 0);
         assert_eq!(get_meta(&conn, "last_updated").unwrap(), None);
         assert_eq!(search(&conn, "first").unwrap().hits.len(), 0);

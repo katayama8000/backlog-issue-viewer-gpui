@@ -38,12 +38,55 @@ pub struct Attachment {
     pub created: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-pub enum Order {
-    /// Full sync: stable ordering by creation.
-    CreatedAsc,
-    /// Incremental sync: oldest change first.
-    UpdatedAsc,
+/// Which issues to list, and in what order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Filter {
+    /// Full sync: oldest created first, from this date (yyyy-MM-dd) if given.
+    CreatedSince(Option<String>),
+    /// Incremental sync: oldest change first, changed on or after this date.
+    UpdatedSince(String),
+}
+
+impl Filter {
+    fn params(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Filter::CreatedSince(since) => {
+                let mut p = vec![("sort", "created".to_string())];
+                if let Some(since) = since {
+                    p.push(("createdSince", since.clone()));
+                }
+                p
+            }
+            Filter::UpdatedSince(since) => vec![
+                ("sort", "updated".to_string()),
+                ("updatedSince", since.clone()),
+            ],
+        }
+    }
+}
+
+/// The user stopped the sync.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sync stopped")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Called once a second while waiting for the rate limit, with the seconds
+/// left; returns false to stop waiting (the call then fails with `Cancelled`).
+pub type OnWait<'a> = &'a dyn Fn(u64) -> bool;
+
+/// Where sync gets issues from. `Client` talks to Backlog; tests use a fake.
+pub trait Source {
+    /// How many issues match, for progress.
+    fn count(&self, filter: &Filter, on_wait: OnWait) -> Result<usize>;
+    /// One page of up to `PAGE_SIZE` issues, oldest first.
+    fn page(&self, filter: &Filter, offset: usize, on_wait: OnWait) -> Result<Vec<Issue>>;
 }
 
 pub struct Client {
@@ -52,6 +95,14 @@ pub struct Client {
 }
 
 pub const PAGE_SIZE: usize = 100;
+
+/// Give up after this many rate-limited answers in a row.
+const MAX_RATE_LIMITED: u32 = 10;
+
+#[derive(Deserialize)]
+struct Count {
+    count: usize,
+}
 
 impl Client {
     pub fn new(config: Config) -> Result<Self> {
@@ -64,31 +115,20 @@ impl Client {
         Ok(Self { http, config })
     }
 
-    /// Fetch one page of issues across every project the API key can see.
-    pub fn issues_page(
+    /// GET an API path, waiting out Backlog's rate limit. `on_wait` is told
+    /// the seconds left, once a second, while waiting.
+    fn get<T: serde::de::DeserializeOwned>(
         &self,
-        offset: usize,
-        order: Order,
-        updated_since: Option<&str>,
-    ) -> Result<Vec<Issue>> {
-        let url = format!("https://{}/api/v2/issues", self.config.space);
-        let sort = match order {
-            Order::CreatedAsc => "created",
-            Order::UpdatedAsc => "updated",
-        };
-        let mut query: Vec<(&str, String)> = vec![
-            ("apiKey", self.config.api_key.clone()),
-            ("count", PAGE_SIZE.to_string()),
-            ("offset", offset.to_string()),
-            ("sort", sort.to_string()),
-            ("order", "asc".to_string()),
-        ];
-        if let Some(since) = updated_since {
-            query.push(("updatedSince", since.to_string()));
-        }
+        path: &str,
+        params: Vec<(&'static str, String)>,
+        on_wait: OnWait,
+    ) -> Result<T> {
+        let url = format!("https://{}/api/v2/{path}", self.config.space);
+        let mut query = vec![("apiKey", self.config.api_key.clone())];
+        query.extend(params);
 
-        // Retry on rate limiting (429) using the reset header when present.
-        for attempt in 0..5 {
+        let mut limited = 0;
+        loop {
             let resp = self
                 .http
                 .get(&url)
@@ -97,23 +137,15 @@ impl Client {
                 // reqwest errors print the URL, which holds the API key, and
                 // the message is shown in the window.
                 .map_err(reqwest::Error::without_url)
-                .context("requesting /api/v2/issues")?;
+                .with_context(|| format!("requesting /api/v2/{path}"))?;
             let status = resp.status();
+            let limit = RateLimit::from_headers(resp.headers());
             if status.as_u16() == 429 {
-                let wait = resp
-                    .headers()
-                    .get("X-RateLimit-Reset")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(|reset| {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        reset.saturating_sub(now).clamp(1, 120)
-                    })
-                    .unwrap_or(10 * (attempt + 1));
-                std::thread::sleep(Duration::from_secs(wait));
+                limited += 1;
+                if limited >= MAX_RATE_LIMITED {
+                    bail!("Backlog kept refusing requests (rate limit); try again later");
+                }
+                wait(limit.wait_secs(now_secs()).unwrap_or(60), on_wait)?;
                 continue;
             }
             if status.is_redirection() {
@@ -140,13 +172,89 @@ impl Client {
                     body.chars().take(300).collect::<String>()
                 );
             }
-            return resp
-                .json::<Vec<Issue>>()
+            let value = resp
+                .json::<T>()
                 .map_err(reqwest::Error::without_url)
-                .context("decoding issues JSON");
+                .with_context(|| format!("decoding /api/v2/{path}"))?;
+            // Out of requests: wait for the window to reset before the next one,
+            // rather than being refused.
+            if limit.remaining == Some(0)
+                && let Some(secs) = limit.wait_secs(now_secs())
+            {
+                wait(secs, on_wait)?;
+            }
+            return Ok(value);
         }
-        bail!("rate limited too many times; try again later")
     }
+}
+
+impl Source for Client {
+    fn count(&self, filter: &Filter, on_wait: OnWait) -> Result<usize> {
+        // The count endpoint takes the same filters, but not sorting.
+        let params = filter
+            .params()
+            .into_iter()
+            .filter(|(k, _)| *k != "sort")
+            .collect();
+        Ok(self.get::<Count>("issues/count", params, on_wait)?.count)
+    }
+
+    /// Fetch one page of issues across every project the API key can see.
+    fn page(&self, filter: &Filter, offset: usize, on_wait: OnWait) -> Result<Vec<Issue>> {
+        let mut params = filter.params();
+        params.extend([
+            ("count", PAGE_SIZE.to_string()),
+            ("offset", offset.to_string()),
+            ("order", "asc".to_string()),
+        ]);
+        self.get("issues", params, on_wait)
+    }
+}
+
+/// Backlog's `X-RateLimit-*` headers.
+#[derive(Debug, Default, PartialEq)]
+struct RateLimit {
+    remaining: Option<u64>,
+    /// When the limit resets, in Unix seconds.
+    reset: Option<u64>,
+}
+
+impl RateLimit {
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let num = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        Self {
+            remaining: num("X-RateLimit-Remaining"),
+            reset: num("X-RateLimit-Reset"),
+        }
+    }
+
+    /// Seconds until the reset, at least 1 and at most 10 minutes.
+    fn wait_secs(&self, now: u64) -> Option<u64> {
+        self.reset
+            .map(|reset| reset.saturating_sub(now).clamp(1, 600))
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn wait(secs: u64, on_wait: OnWait) -> Result<()> {
+    for left in (1..=secs).rev() {
+        if !on_wait(left) {
+            return Err(Cancelled.into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -165,10 +273,41 @@ mod tests {
     fn errors_do_not_show_the_api_key() {
         // Nothing listens on port 1, so the request fails to connect.
         let err = client("127.0.0.1:1")
-            .issues_page(0, Order::CreatedAsc, None)
+            .page(&Filter::CreatedSince(None), 0, &|_| true)
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("requesting /api/v2/issues"), "{msg}");
         assert!(!msg.contains("SECRET-KEY"), "{msg}");
+    }
+
+    #[test]
+    fn rate_limit_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("X-RateLimit-Remaining", "0".parse().unwrap());
+        headers.insert("X-RateLimit-Reset", "1000".parse().unwrap());
+        let limit = RateLimit::from_headers(&headers);
+        assert_eq!(limit.remaining, Some(0));
+        assert_eq!(limit.wait_secs(970), Some(30));
+        // Already reset, or a clock ahead of the server: wait a moment anyway.
+        assert_eq!(limit.wait_secs(2000), Some(1));
+        assert_eq!(RateLimit::default().wait_secs(0), None);
+    }
+
+    #[test]
+    fn filter_params() {
+        assert_eq!(
+            Filter::CreatedSince(Some("2024-01-02".into())).params(),
+            vec![
+                ("sort", "created".to_string()),
+                ("createdSince", "2024-01-02".to_string())
+            ]
+        );
+        assert_eq!(
+            Filter::UpdatedSince("2024-01-02".into()).params(),
+            vec![
+                ("sort", "updated".to_string()),
+                ("updatedSince", "2024-01-02".to_string())
+            ]
+        );
     }
 }

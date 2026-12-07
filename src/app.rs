@@ -7,7 +7,11 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::{ActiveTheme as _, IconName, Theme, ThemeMode, TitleBar, WindowExt as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, TitleBar,
+    WindowExt as _,
+};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity,
     FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu,
@@ -22,6 +26,7 @@ use gpui_kit::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 actions!(
     issue_viewer,
@@ -124,6 +129,19 @@ fn apply_backlog_theme(cx: &mut App) {
 /// Key bindings. Bound after the component defaults so these win inside the
 /// search box (e.g. down leaves it instead of moving the caret, tab moves focus
 /// instead of indenting).
+/// 12345 → "12,345".
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn bind_keys(cx: &mut App) {
     // Keyboard focus moves between the search box, the toolbar buttons
     // and the result list.
@@ -237,6 +255,14 @@ pub struct IssueViewer {
 
     total: usize,
     syncing: bool,
+    /// Issues fetched so far and, when known, how many this sync will fetch.
+    sync_progress: (usize, Option<usize>),
+    /// Seconds until Backlog's rate limit resets, while sync waits for it.
+    sync_wait: Option<u64>,
+    /// Why the last sync failed, until the next sync or until dismissed.
+    sync_error: Option<SharedString>,
+    /// Set to stop the running sync after its current request.
+    sync_stop: Arc<AtomicBool>,
     sync_status: SharedString,
     _sync_task: Option<Task<()>>,
 
@@ -492,6 +518,10 @@ impl IssueViewer {
             appearance,
             total: 0,
             syncing: false,
+            sync_progress: (0, None),
+            sync_wait: None,
+            sync_error: None,
+            sync_stop: Arc::new(AtomicBool::new(false)),
             _sync_task: None,
             list_focus: cx.focus_handle(),
             sync_focus: cx.focus_handle(),
@@ -596,13 +626,21 @@ impl IssueViewer {
             }
         };
         self.syncing = true;
+        self.sync_progress = (0, None);
+        self.sync_wait = None;
+        self.sync_error = None;
+        self.sync_stop = Arc::new(AtomicBool::new(false));
         self.sync_status = "Syncing…".into();
+        // On the first sync, show issues as they arrive. Later syncs refresh
+        // the results once at the end, so the selection does not jump.
+        let show_as_they_arrive = self.total == 0;
         cx.notify();
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let db_path = self.db_path.clone();
+        let stop = self.sync_stop.clone();
         std::thread::spawn(move || {
-            sync::run(config, &db_path, |msg| {
+            sync::run(config, &db_path, stop, |msg| {
                 let _ = tx.unbounded_send(msg);
             })
         });
@@ -610,21 +648,7 @@ impl IssueViewer {
             while let Some(msg) = rx.next().await {
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        match msg {
-                            SyncMsg::Progress { fetched } => {
-                                this.sync_status =
-                                    format!("Syncing… {fetched} issues fetched").into();
-                            }
-                            SyncMsg::Done(result) => {
-                                this.syncing = false;
-                                this.sync_status = match result {
-                                    Ok(n) => format!("Sync complete: {n} issues updated").into(),
-                                    Err(e) => format!("Sync failed: {e}").into(),
-                                };
-                                this.search(cx);
-                            }
-                        }
-                        cx.notify();
+                        this.on_sync_msg(msg, show_as_they_arrive, cx)
                     })
                     .is_ok();
                 if !keep_going {
@@ -632,6 +656,52 @@ impl IssueViewer {
                 }
             }
         }));
+    }
+
+    fn stop_sync(&mut self, cx: &mut Context<Self>) {
+        if self.syncing {
+            self.sync_stop.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    fn on_sync_msg(&mut self, msg: SyncMsg, show_as_they_arrive: bool, cx: &mut Context<Self>) {
+        match msg {
+            SyncMsg::Progress { fetched, total } => {
+                self.sync_progress = (fetched, total);
+                self.sync_wait = None;
+                if show_as_they_arrive && fetched > 0 {
+                    self.search(cx);
+                }
+            }
+            SyncMsg::Waiting { seconds } => self.sync_wait = Some(seconds),
+            SyncMsg::Done(result) => {
+                self.syncing = false;
+                self.sync_wait = None;
+                match result {
+                    Ok(outcome) if outcome.stopped => {
+                        self.sync_status = format!(
+                            "Sync stopped after {} issues. Sync again to continue.",
+                            thousands(outcome.fetched)
+                        )
+                        .into();
+                    }
+                    Ok(outcome) => {
+                        self.sync_status = format!(
+                            "Sync complete: {} issues updated",
+                            thousands(outcome.fetched)
+                        )
+                        .into();
+                    }
+                    Err(e) => {
+                        self.sync_status = "Sync failed".into();
+                        self.sync_error = Some(e.into());
+                    }
+                }
+                self.search(cx);
+            }
+        }
+        cx.notify();
     }
 
     /// `notice` is shown at the top of the dialog, e.g. why it was opened.
@@ -805,7 +875,7 @@ impl IssueViewer {
         let db_path = self.db_path.clone();
         let work = cx.background_spawn(async move {
             let conn = db::open(&db_path)?;
-            db::ensure_space(&conn, &space, sync::LAST_UPDATED_KEY)
+            db::ensure_space(&conn, &space)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -891,6 +961,124 @@ impl IssueViewer {
                 None
             }
         }
+    }
+
+    /// Progress bar under the toolbar while syncing.
+    fn render_sync_progress(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (fetched, total) = self.sync_progress;
+        let stopping = self.sync_stop.load(Ordering::Relaxed);
+        let label: SharedString = match self.sync_wait {
+            _ if stopping => "Stopping after the current request…".into(),
+            Some(secs) => format!("Backlog's request limit reached. Continuing in {secs}s…").into(),
+            None => "Downloading issues from Backlog…".into(),
+        };
+        let count: SharedString = match total {
+            Some(total) => format!("{} / {}", thousands(fetched), thousands(total)).into(),
+            None => "".into(),
+        };
+        let percent = match total {
+            Some(total) if total > 0 => fetched as f32 / total as f32 * 100.,
+            _ => 0.,
+        };
+        let color = if self.sync_wait.is_some() {
+            theme.warning
+        } else {
+            theme.primary
+        };
+        div()
+            .id("sync-progress")
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .when(self.sync_wait.is_some(), |d| d.text_color(theme.warning))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_color(theme.muted_foreground).child(count))
+                            .child(
+                                Button::new("sync-stop")
+                                    .xsmall()
+                                    .label("Stop")
+                                    .disabled(stopping)
+                                    .tooltip("Stop syncing. Downloaded issues are kept; Sync continues from there.")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop_sync(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                Progress::new("sync-progress-bar")
+                    .color(color)
+                    // Until the total is known, show that something is happening.
+                    .loading(total.is_none())
+                    .value(percent),
+            )
+    }
+
+    /// Why the last sync failed, with a way to try again.
+    fn render_sync_error(&self, error: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.danger)
+            .bg(theme.danger.opacity(0.12))
+            .child(gpui_kit::component::Icon::new(IconName::TriangleAlert).text_color(theme.danger))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.danger)
+                            .child("Sync failed"),
+                    )
+                    .child(div().text_xs().child(error))
+                    .child(
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            "Issues downloaded so far are kept. Retry continues from there.",
+                        ),
+                    ),
+            )
+            .child(
+                Button::new("sync-retry")
+                    .label("Retry")
+                    .on_click(cx.listener(|this, _, window, cx| this.start_sync(window, cx))),
+            )
+            .child(
+                Button::new("sync-error-close")
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_error = None;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn open_selected(&mut self, cx: &mut Context<Self>) {
@@ -1046,6 +1234,13 @@ impl IssueViewer {
 
 impl Render for IssueViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sync_progress = self
+            .syncing
+            .then(|| self.render_sync_progress(cx).into_any_element());
+        let sync_error = self
+            .sync_error
+            .clone()
+            .map(|error| self.render_sync_error(error, cx).into_any_element());
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let hits = self.hits.clone();
@@ -1260,6 +1455,8 @@ impl Render for IssueViewer {
                             ),
                     ),
             )
+            .children(sync_progress)
+            .children(sync_error)
             // Setup banner, shown above existing results. With no results the
             // empty state below carries the same message instead.
             .when_some(setup_problem.clone().filter(|_| count > 0), |d, problem| {
@@ -1300,6 +1497,12 @@ impl Render for IssueViewer {
                         let (title, detail): (SharedString, SharedString) =
                             if let Some(problem) = setup_problem.clone() {
                                 ("Welcome to Backlog Issue Viewer".into(), problem)
+                            } else if self.total == 0 && self.syncing {
+                                (
+                                    "Downloading your issues…".into(),
+                                    "The first sync of a large space takes a while. Issues show up here as they arrive."
+                                        .into(),
+                                )
                             } else if self.total == 0 {
                                 (
                                     "No issues yet".into(),
@@ -1381,6 +1584,14 @@ impl Render for IssueViewer {
 #[cfg(test)]
 mod tests {
     use super::FocusTarget::{self, *};
+
+    #[test]
+    fn thousands_separators() {
+        assert_eq!(super::thousands(0), "0");
+        assert_eq!(super::thousands(999), "999");
+        assert_eq!(super::thousands(1000), "1,000");
+        assert_eq!(super::thousands(1234567), "1,234,567");
+    }
 
     #[test]
     fn tab_order_wraps() {
@@ -1644,6 +1855,81 @@ mod ui_tests {
         ui.press("cmd-enter");
         let url = ui.selected_url();
         assert_eq!(ui.cx.opened_url(), Some(url));
+    }
+
+    #[gpui_kit::test]
+    fn sync_shows_progress_waits_and_failures(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        let send = |ui: &mut Ui, msg: SyncMsg| {
+            ui.view.update(ui.cx, |this, cx| {
+                this.syncing = true;
+                this.on_sync_msg(msg, false, cx)
+            });
+            ui.settle();
+        };
+        send(
+            &mut ui,
+            SyncMsg::Progress {
+                fetched: 1200,
+                total: Some(15000),
+            },
+        );
+        ui.view.read_with(ui.cx, |this, _| {
+            assert_eq!(this.sync_progress, (1200, Some(15000)));
+            assert_eq!(this.sync_wait, None);
+        });
+
+        send(&mut ui, SyncMsg::Waiting { seconds: 42 });
+        ui.view
+            .read_with(ui.cx, |this, _| assert_eq!(this.sync_wait, Some(42)));
+
+        // Progress after the wait clears it.
+        send(
+            &mut ui,
+            SyncMsg::Progress {
+                fetched: 1300,
+                total: Some(15000),
+            },
+        );
+        ui.view
+            .read_with(ui.cx, |this, _| assert_eq!(this.sync_wait, None));
+
+        // Stop: the flag is set and the label says so until the sync ends.
+        ui.view.update(ui.cx, |this, cx| this.stop_sync(cx));
+        ui.settle();
+        ui.view.read_with(ui.cx, |this, _| {
+            assert!(this.sync_stop.load(Ordering::Relaxed))
+        });
+        send(
+            &mut ui,
+            SyncMsg::Done(Ok(sync::Outcome {
+                fetched: 1300,
+                stopped: true,
+            })),
+        );
+        ui.view.read_with(ui.cx, |this, _| {
+            assert!(!this.syncing);
+            assert_eq!(this.sync_error, None);
+            assert!(
+                this.sync_status
+                    .starts_with("Sync stopped after 1,300 issues")
+            );
+        });
+
+        send(&mut ui, SyncMsg::Done(Err("rate limited".into())));
+        ui.view.read_with(ui.cx, |this, _| {
+            assert!(!this.syncing);
+            assert_eq!(this.sync_error.as_deref(), Some("rate limited"));
+        });
+
+        // Dismissing the error hides it.
+        ui.view.update(ui.cx, |this, cx| {
+            this.sync_error = None;
+            cx.notify();
+        });
+        ui.settle();
+        ui.view
+            .read_with(ui.cx, |this, _| assert_eq!(this.sync_error, None));
     }
 
     #[gpui_kit::test]
