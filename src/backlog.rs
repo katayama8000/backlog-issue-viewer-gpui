@@ -58,6 +58,8 @@ impl Client {
         let http = reqwest::blocking::Client::builder()
             .user_agent("backlog-issue-viewer-gpui")
             .timeout(Duration::from_secs(60))
+            // The API key is in the query string: never forward it to another host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { http, config })
     }
@@ -92,6 +94,9 @@ impl Client {
                 .get(&url)
                 .query(&query)
                 .send()
+                // reqwest errors print the URL, which holds the API key, and
+                // the message is shown in the window.
+                .map_err(reqwest::Error::without_url)
                 .context("requesting /api/v2/issues")?;
             let status = resp.status();
             if status.as_u16() == 429 {
@@ -118,8 +123,35 @@ impl Client {
                     body.chars().take(300).collect::<String>()
                 );
             }
-            return resp.json::<Vec<Issue>>().context("decoding issues JSON");
+            return resp
+                .json::<Vec<Issue>>()
+                .map_err(reqwest::Error::without_url)
+                .context("decoding issues JSON");
         }
         bail!("rate limited too many times; try again later")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(space: &str) -> Client {
+        Client::new(Config {
+            space: space.into(),
+            api_key: "SECRET-KEY".into(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn errors_do_not_show_the_api_key() {
+        // Nothing listens on port 1, so the request fails to connect.
+        let err = client("127.0.0.1:1")
+            .issues_page(0, Order::CreatedAsc, None)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("requesting /api/v2/issues"), "{msg}");
+        assert!(!msg.contains("SECRET-KEY"), "{msg}");
     }
 }
