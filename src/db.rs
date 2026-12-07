@@ -63,13 +63,76 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 "#;
 
 pub fn open(path: &Path) -> Result<Connection> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    if is_plain_file(path) {
+        make_private(path)?;
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
     Ok(conn)
+}
+
+/// True for a database path on disk; false for `:memory:`, an empty path
+/// (a temporary database) and `file:` URIs, which SQLite resolves itself.
+fn is_plain_file(path: &Path) -> bool {
+    let s = path.as_os_str();
+    !s.is_empty() && s != ":memory:" && !path.to_string_lossy().starts_with("file:")
+}
+
+/// The database holds issue text, so keep it private to the user: the data
+/// directory is 0700, and the database with its WAL files is 0600.
+///
+/// Tightening something that already exists is best effort: a database the
+/// user pointed us at may be shared on purpose or not ours to change, so a
+/// failure there never stops the app, and symlinks are left alone.
+fn make_private(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(dir)?;
+        } else if dir == crate::config::data_dir() {
+            // Made by an older version with default permissions.
+            tighten(dir, 0o700);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Create the file owner-only before SQLite does; SQLite gives the WAL
+        // and shared-memory files the same permissions as the database.
+        if std::fs::symlink_metadata(path).is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path);
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            tighten(Path::new(&file), 0o600);
+        }
+    }
+    Ok(())
+}
+
+/// Remove group and other access from a real file or directory, if it has any.
+fn tighten(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_symlink() && meta.permissions().mode() & 0o077 != 0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -446,6 +509,68 @@ mod tests {
         let r = search(&conn, "").unwrap();
         assert_eq!(r.hits.len(), 3);
         assert_eq!(r.hits[0].issue_key, "OTHER-7");
+    }
+
+    /// A temporary directory, removed even when the test fails.
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("biv-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new("perm");
+        let path = tmp.0.join("data").join("issues.sqlite3");
+        let conn = open(&path).unwrap();
+        set_meta(&conn, "k", "v").unwrap();
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&tmp.0.join("data").join("issues.sqlite3-wal")), 0o600);
+        drop(conn);
+
+        // An existing, readable database is tightened on the next open.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open(&path).unwrap());
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn databases_we_should_not_change_still_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A symlinked database: the target keeps its permissions.
+        let tmp = TempDir::new("link");
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let target = tmp.0.join("shared.sqlite3");
+        drop(open(&target).unwrap());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = tmp.0.join("link.sqlite3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        drop(open(&link).unwrap());
+        assert_eq!(mode(&target), 0o640);
+
+        // Not plain files: no file is created for them.
+        assert!(!is_plain_file(Path::new("")));
+        assert!(!is_plain_file(Path::new(":memory:")));
+        assert!(!is_plain_file(Path::new("file::memory:?cache=shared")));
+        drop(open(Path::new("")).unwrap());
     }
 
     #[test]
