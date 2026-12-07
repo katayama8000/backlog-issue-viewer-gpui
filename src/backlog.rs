@@ -116,6 +116,23 @@ impl Client {
                 std::thread::sleep(Duration::from_secs(wait));
                 continue;
             }
+            if status.is_redirection() {
+                // Not followed: the API key would go along. Say where it points
+                // so the space setting can be fixed.
+                let target = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| resp.url().join(v).ok())
+                    .and_then(|u| u.host_str().map(str::to_string));
+                match target {
+                    Some(host) if host != self.config.space => bail!(
+                        "{} redirects to {host}; if that is your space, update the space in Settings",
+                        self.config.space
+                    ),
+                    _ => bail!("Backlog API returned {status} (redirects are not followed)"),
+                }
+            }
             if !status.is_success() {
                 let body = resp.text().unwrap_or_default();
                 bail!(
