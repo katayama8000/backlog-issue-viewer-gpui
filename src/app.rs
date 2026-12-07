@@ -29,6 +29,7 @@ actions!(
         SelectPrev,
         SelectNext,
         OpenSelected,
+        OpenFromSearch,
         CopyUrl,
         CopyIssueKey,
         SyncNow,
@@ -133,10 +134,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-p", SelectPrev, Some(LIST_CONTEXT)),
         KeyBinding::new("ctrl-n", SelectNext, Some(LIST_CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
+        KeyBinding::new("cmd-enter", OpenSelected, Some(LIST_CONTEXT)),
         KeyBinding::new("escape", FocusSearch, Some(LIST_CONTEXT)),
         // Search box.
         KeyBinding::new("down", FocusList, Some("Input")),
         KeyBinding::new("ctrl-n", FocusList, Some("Input")),
+        KeyBinding::new("cmd-enter", OpenFromSearch, Some("Input")),
         // Toolbar buttons (Enter / Space press the focused button).
         KeyBinding::new("left", ToolbarLeft, Some(TOOLBAR_CONTEXT)),
         KeyBinding::new("right", ToolbarRight, Some(TOOLBAR_CONTEXT)),
@@ -1006,11 +1009,11 @@ impl IssueViewer {
                     .truncate()
                     .child(snippet),
             )
-            // ⌘-click or double-click opens the issue in the browser.
+            // ⌘-click opens the issue in the browser.
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
                 this.focus(FocusTarget::List, window, cx);
-                if ev.click_count() >= 2 || ev.modifiers().platform {
+                if ev.modifiers().platform {
                     this.open_selected(cx);
                 }
             }))
@@ -1095,6 +1098,14 @@ impl Render for IssueViewer {
             .on_action(cx.listener(|this, _: &FocusList, window, cx| {
                 if !this.hits.is_empty() {
                     this.focus(FocusTarget::List, window, cx);
+                }
+            }))
+            // ⌘Enter in the search box shows the selection in the list and
+            // opens it straight away.
+            .on_action(cx.listener(|this, _: &OpenFromSearch, window, cx| {
+                if !this.hits.is_empty() {
+                    this.focus(FocusTarget::List, window, cx);
+                    this.open_selected(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
@@ -1361,7 +1372,7 @@ impl Render for IssueViewer {
                     .child(summary_line)
                     .child(div().truncate().child(self.sync_status.clone()))
                     .child(
-                        "↑↓ move · ⇥ next control · ⏎ / ⌘-click open · right-click menu · ⌘R sync",
+                        "↑↓ move · Tab switch focus · ⌘⏎ / ⌘-click open · right-click menu · ⌘R sync",
                     ),
             )
     }
@@ -1609,6 +1620,28 @@ mod ui_tests {
         assert_eq!(ui.selected(), 1);
 
         ui.press("enter");
+        let url = ui.selected_url();
+        assert_eq!(ui.cx.opened_url(), Some(url));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_enter_opens_from_search_and_list(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        ui.press("down");
+        ui.press("down");
+        ui.press("escape");
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+
+        // From the search box: opens the selected issue and shows it.
+        ui.press("cmd-enter");
+        let url = ui.selected_url();
+        assert_eq!(ui.cx.opened_url(), Some(url));
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+        assert_eq!(ui.selected(), 1);
+
+        // From the list.
+        ui.press("up");
+        ui.press("cmd-enter");
         let url = ui.selected_url();
         assert_eq!(ui.cx.opened_url(), Some(url));
     }

@@ -43,6 +43,7 @@ It downloads the latest release into Applications. Run it again to update.
 | ← / →            | Move between the buttons at the top |
 | Esc              | Back to search from the list (typing there also goes to search) |
 | Enter            | In search: go to the list. In the list: open the issue |
+| ⌘Enter           | Open the selected issue (from search or the list) |
 | ⌘-click          | Open the issue in the browser |
 | Right-click      | Open, copy URL / key, Settings |
 | ⇧⌘C              | Copy the issue URL            |
