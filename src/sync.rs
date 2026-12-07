@@ -35,7 +35,12 @@ pub struct Outcome {
     pub stopped: bool,
 }
 
-/// When the last completed sync saw changes up to (an `updated` timestamp).
+/// Pages overlap by this many issues, so an issue deleted during the sync
+/// (which shifts the rest of the list up) does not make us skip another.
+const OVERLAP: usize = 5;
+
+/// Changes before this time are stored (the start of the day the last
+/// completed sync began, as an `updated`-style timestamp).
 pub const LAST_UPDATED_KEY: &str = "last_updated";
 /// During a full sync: the `created` timestamp of the newest issue stored.
 const FULL_SYNC_FROM_KEY: &str = "full_sync_from";
@@ -85,10 +90,12 @@ fn sync(
         !stopped()
     };
     let mut offset = 0;
+    // Issues fetched so far (pages overlap, so this runs ahead of `offset`).
+    let mut fetched = 0;
     // Saved progress is per page, so stopping between requests loses nothing.
-    let stop_here = |offset| {
+    let stop_here = |fetched| {
         Ok(Outcome {
-            fetched: offset,
+            fetched,
             stopped: true,
         })
     };
@@ -101,13 +108,12 @@ fn sync(
         total: Some(total),
     });
 
-    let mut max_updated = last_updated.unwrap_or_default();
     loop {
         if stopped() {
-            return stop_here(offset);
+            return stop_here(fetched);
         }
         let page = match source.page(&filter, offset, &on_wait) {
-            Err(e) if e.is::<Cancelled>() => return stop_here(offset),
+            Err(e) if e.is::<Cancelled>() => return stop_here(fetched),
             r => r?,
         };
         let n = page.len();
@@ -117,35 +123,31 @@ fn sync(
             if let Some(created) = page.iter().rev().find_map(|i| i.created.as_deref()) {
                 db::set_meta(conn, FULL_SYNC_FROM_KEY, created)?;
             }
-        } else {
-            for u in page.iter().filter_map(|i| i.updated.as_deref()) {
-                if u > max_updated.as_str() {
-                    max_updated = u.to_string();
-                }
-            }
         }
-        offset += n;
+        fetched = offset + n;
         report(SyncMsg::Progress {
-            fetched: offset,
-            total: Some(total.max(offset)),
+            fetched,
+            total: Some(total.max(fetched)),
         });
         if n < PAGE_SIZE {
             break;
         }
+        offset = fetched - OVERLAP;
     }
 
-    if full {
-        // Anything changed while the full sync ran is picked up by the next
-        // incremental sync, which starts from the day the full sync began.
+    // Anything changed while this sync ran is picked up by the next one,
+    // which starts from the day this one began.
+    let started = if full {
         let started = db::get_meta(conn, FULL_SYNC_STARTED_KEY)?.unwrap_or(today.to_string());
-        db::set_meta(conn, LAST_UPDATED_KEY, &format!("{started}T00:00:00Z"))?;
         db::delete_meta(conn, FULL_SYNC_FROM_KEY)?;
         db::delete_meta(conn, FULL_SYNC_STARTED_KEY)?;
-    } else if !max_updated.is_empty() {
-        db::set_meta(conn, LAST_UPDATED_KEY, &max_updated)?;
-    }
+        started
+    } else {
+        today.to_string()
+    };
+    db::set_meta(conn, LAST_UPDATED_KEY, &format!("{started}T00:00:00Z"))?;
     Ok(Outcome {
-        fetched: offset,
+        fetched,
         stopped: false,
     })
 }
@@ -214,6 +216,9 @@ mod tests {
     struct Fake {
         issues: Vec<Issue>,
         fail_at: Cell<Option<usize>>,
+        /// Deleted from Backlog right after the first page is served.
+        delete_after_first_page: Cell<Option<i64>>,
+        deleted: RefCell<Vec<i64>>,
         pages: Cell<usize>,
         filters: RefCell<Vec<Filter>>,
     }
@@ -234,6 +239,8 @@ mod tests {
                     })
                     .collect(),
                 fail_at: Cell::new(None),
+                delete_after_first_page: Cell::new(None),
+                deleted: RefCell::new(Vec::new()),
                 pages: Cell::new(0),
                 filters: RefCell::new(Vec::new()),
             }
@@ -243,6 +250,7 @@ mod tests {
             let mut v: Vec<&Issue> = self
                 .issues
                 .iter()
+                .filter(|i| !self.deleted.borrow().contains(&i.id))
                 .filter(|i| match filter {
                     Filter::CreatedSince(None) => true,
                     Filter::CreatedSince(Some(d)) => i.created.as_deref().unwrap()[..10] >= **d,
@@ -251,7 +259,7 @@ mod tests {
                 .collect();
             match filter {
                 Filter::CreatedSince(_) => v.sort_by_key(|i| i.created.clone()),
-                Filter::UpdatedSince(_) => v.sort_by_key(|i| i.updated.clone()),
+                Filter::UpdatedSince(_) => v.sort_by_key(|i| std::cmp::Reverse(i.updated.clone())),
             }
             v
         }
@@ -275,7 +283,7 @@ mod tests {
                 self.fail_at.set(None);
                 anyhow::bail!("rate limited");
             }
-            Ok(self
+            let page: Vec<Issue> = self
                 .matching(filter)
                 .into_iter()
                 .skip(offset)
@@ -287,7 +295,13 @@ mod tests {
                     }))
                     .unwrap()
                 })
-                .collect())
+                .collect();
+            if n == 0
+                && let Some(id) = self.delete_after_first_page.take()
+            {
+                self.deleted.borrow_mut().push(id);
+            }
+            Ok(page)
         }
     }
 
@@ -326,7 +340,7 @@ mod tests {
             vec![
                 (0, Some(250)),
                 (100, Some(250)),
-                (200, Some(250)),
+                (195, Some(250)),
                 (250, Some(250))
             ]
         );
@@ -353,8 +367,9 @@ mod tests {
         let mut conn = conn();
         let go = AtomicBool::new(false);
         assert!(sync(&fake, &mut conn, "2025-06-01", &go, &|_| {}).is_err());
-        // Two pages were kept, and no cursor: the full sync is not finished.
-        assert_eq!(db::issue_count(&conn).unwrap(), 200);
+        // Two (overlapping) pages were kept, and no cursor: the full sync is
+        // not finished.
+        assert_eq!(db::issue_count(&conn).unwrap(), 195);
         assert_eq!(db::get_meta(&conn, LAST_UPDATED_KEY).unwrap(), None);
 
         // Retrying (even on a later day) starts from the last stored issue's
@@ -362,7 +377,7 @@ mod tests {
         let fetched = sync(&fake, &mut conn, "2025-06-05", &go, &|_| {})
             .unwrap()
             .fetched;
-        let last_stored = format_date(19_723 + 199);
+        let last_stored = format_date(19_723 + 194);
         assert_eq!(
             fake.filters.borrow()[3],
             Filter::CreatedSince(Some(day_before(&last_stored)))
@@ -383,7 +398,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         // Stop once the second page has arrived.
         let report = |m: SyncMsg| {
-            if let SyncMsg::Progress { fetched: 200, .. } = m {
+            if let SyncMsg::Progress { fetched: 195, .. } = m {
                 stop.store(true, Ordering::Relaxed);
             }
         };
@@ -391,11 +406,11 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome {
-                fetched: 200,
+                fetched: 195,
                 stopped: true
             }
         );
-        assert_eq!(db::issue_count(&conn).unwrap(), 200);
+        assert_eq!(db::issue_count(&conn).unwrap(), 195);
         assert_eq!(db::get_meta(&conn, LAST_UPDATED_KEY).unwrap(), None);
 
         // The next sync finishes the job.
@@ -403,5 +418,37 @@ mod tests {
         let outcome = sync(&fake, &mut conn, "2025-06-01", &go, &|_| {}).unwrap();
         assert!(!outcome.stopped);
         assert_eq!(db::issue_count(&conn).unwrap(), 250);
+    }
+
+    #[test]
+    fn an_issue_deleted_during_the_sync_does_not_hide_another() {
+        let fake = Fake::new(250);
+        // Deleting an early issue shifts every later one up by one place.
+        fake.delete_after_first_page.set(Some(3));
+        let mut conn = conn();
+        let go = AtomicBool::new(false);
+        sync(&fake, &mut conn, "2025-06-01", &go, &|_| {}).unwrap();
+        // All 250 are stored (issue 3 was fetched before it was deleted).
+        assert_eq!(db::issue_count(&conn).unwrap(), 250);
+    }
+
+    #[test]
+    fn incremental_sync_lists_newest_changes_first() {
+        let fake = Fake::new(10);
+        let mut conn = conn();
+        let go = AtomicBool::new(false);
+        sync(&fake, &mut conn, "2025-06-01", &go, &|_| {}).unwrap();
+        db::set_meta(&conn, LAST_UPDATED_KEY, "2024-01-05T00:00:00Z").unwrap();
+        let outcome = sync(&fake, &mut conn, "2025-06-02", &go, &|_| {}).unwrap();
+        // Updated on or after 2024-01-04: issues 4..=10, and issue 1.
+        assert_eq!(outcome.fetched, 8);
+        assert_eq!(
+            fake.filters.borrow().last(),
+            Some(&Filter::UpdatedSince("2024-01-04".into()))
+        );
+        assert_eq!(
+            db::get_meta(&conn, LAST_UPDATED_KEY).unwrap().as_deref(),
+            Some("2025-06-02T00:00:00Z")
+        );
     }
 }

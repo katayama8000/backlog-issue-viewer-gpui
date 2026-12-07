@@ -43,7 +43,7 @@ pub struct Attachment {
 pub enum Filter {
     /// Full sync: oldest created first, from this date (yyyy-MM-dd) if given.
     CreatedSince(Option<String>),
-    /// Incremental sync: oldest change first, changed on or after this date.
+    /// Incremental sync: newest change first, changed on or after this date.
     UpdatedSince(String),
 }
 
@@ -51,14 +51,21 @@ impl Filter {
     fn params(&self) -> Vec<(&'static str, String)> {
         match self {
             Filter::CreatedSince(since) => {
-                let mut p = vec![("sort", "created".to_string())];
+                let mut p = vec![
+                    ("sort", "created".to_string()),
+                    ("order", "asc".to_string()),
+                ];
                 if let Some(since) = since {
                     p.push(("createdSince", since.clone()));
                 }
                 p
             }
+            // Newest change first: an issue edited during the sync moves to
+            // the front, which only repeats an issue on the next page instead
+            // of skipping one.
             Filter::UpdatedSince(since) => vec![
                 ("sort", "updated".to_string()),
+                ("order", "desc".to_string()),
                 ("updatedSince", since.clone()),
             ],
         }
@@ -85,13 +92,15 @@ pub type OnWait<'a> = &'a dyn Fn(u64) -> bool;
 pub trait Source {
     /// How many issues match, for progress.
     fn count(&self, filter: &Filter, on_wait: OnWait) -> Result<usize>;
-    /// One page of up to `PAGE_SIZE` issues, oldest first.
+    /// One page of up to `PAGE_SIZE` issues, in the filter's order.
     fn page(&self, filter: &Filter, offset: usize, on_wait: OnWait) -> Result<Vec<Issue>>;
 }
 
 pub struct Client {
     http: reqwest::blocking::Client,
     config: Config,
+    /// No requests left until then (Unix seconds): wait before the next one.
+    not_before: std::cell::Cell<Option<u64>>,
 }
 
 pub const PAGE_SIZE: usize = 100;
@@ -112,7 +121,11 @@ impl Client {
             // The API key is in the query string: never forward it to another host.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config,
+            not_before: Default::default(),
+        })
     }
 
     /// GET an API path, waiting out Backlog's rate limit. `on_wait` is told
@@ -129,6 +142,12 @@ impl Client {
 
         let mut limited = 0;
         loop {
+            if let Some(at) = self.not_before.take() {
+                let now = now_secs();
+                if at > now {
+                    wait((at - now).min(600), on_wait)?;
+                }
+            }
             let resp = self
                 .http
                 .get(&url)
@@ -176,12 +195,10 @@ impl Client {
                 .json::<T>()
                 .map_err(reqwest::Error::without_url)
                 .with_context(|| format!("decoding /api/v2/{path}"))?;
-            // Out of requests: wait for the window to reset before the next one,
-            // rather than being refused.
-            if limit.remaining == Some(0)
-                && let Some(secs) = limit.wait_secs(now_secs())
-            {
-                wait(secs, on_wait)?;
+            // Out of requests: wait for the reset before the next request,
+            // rather than being refused. Not now: this may be the last one.
+            if limit.remaining == Some(0) {
+                self.not_before.set(limit.reset);
             }
             return Ok(value);
         }
@@ -194,7 +211,7 @@ impl Source for Client {
         let params = filter
             .params()
             .into_iter()
-            .filter(|(k, _)| *k != "sort")
+            .filter(|(k, _)| *k != "sort" && *k != "order")
             .collect();
         Ok(self.get::<Count>("issues/count", params, on_wait)?.count)
     }
@@ -205,7 +222,6 @@ impl Source for Client {
         params.extend([
             ("count", PAGE_SIZE.to_string()),
             ("offset", offset.to_string()),
-            ("order", "asc".to_string()),
         ]);
         self.get("issues", params, on_wait)
     }
@@ -299,6 +315,7 @@ mod tests {
             Filter::CreatedSince(Some("2024-01-02".into())).params(),
             vec![
                 ("sort", "created".to_string()),
+                ("order", "asc".to_string()),
                 ("createdSince", "2024-01-02".to_string())
             ]
         );
@@ -306,6 +323,7 @@ mod tests {
             Filter::UpdatedSince("2024-01-02".into()).params(),
             vec![
                 ("sort", "updated".to_string()),
+                ("order", "desc".to_string()),
                 ("updatedSince", "2024-01-02".to_string())
             ]
         );

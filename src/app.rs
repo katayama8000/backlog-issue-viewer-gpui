@@ -126,9 +126,6 @@ fn apply_backlog_theme(cx: &mut App) {
     });
 }
 
-/// Key bindings. Bound after the component defaults so these win inside the
-/// search box (e.g. down leaves it instead of moving the caret, tab moves focus
-/// instead of indenting).
 /// 12345 → "12,345".
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
@@ -142,6 +139,9 @@ fn thousands(n: usize) -> String {
     out
 }
 
+/// Key bindings. Bound after the component defaults so these win inside the
+/// search box (e.g. down leaves it instead of moving the caret, tab moves focus
+/// instead of indenting).
 fn bind_keys(cx: &mut App) {
     // Keyboard focus moves between the search box, the toolbar buttons
     // and the result list.
@@ -568,7 +568,18 @@ impl IssueViewer {
     }
 
     /// Run the query on a background thread with its own connection.
+    /// Run the query again (new query: back to the top).
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.run_search(false, cx)
+    }
+
+    /// Re-run the same query for new data, keeping the selected issue and
+    /// the scroll position, e.g. while issues arrive during a sync.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.run_search(true, cx)
+    }
+
+    fn run_search(&mut self, keep_position: bool, cx: &mut Context<Self>) {
         let query = self.query(cx);
         let db_path = self.db_path.clone();
         self.search_generation += 1;
@@ -587,11 +598,27 @@ impl IssueViewer {
                 }
                 match result {
                     Ok((total, result)) => {
+                        let selected_key = keep_position
+                            .then(|| this.hits.get(this.selected).map(|h| h.issue_key.clone()))
+                            .flatten();
                         this.total = total;
                         this.hits = Arc::new(result.hits);
                         this.truncated = result.truncated;
-                        this.selected = 0;
-                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        match selected_key {
+                            Some(key) => {
+                                this.selected = this
+                                    .hits
+                                    .iter()
+                                    .position(|h| h.issue_key == key)
+                                    .unwrap_or(0);
+                            }
+                            None if keep_position => {}
+                            None => {
+                                this.selected = 0;
+                                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            }
+                        }
+                        this.selected = this.selected.min(this.hits.len().saturating_sub(1));
                     }
                     Err(e) => this.sync_status = format!("Search failed: {e:#}").into(),
                 }
@@ -631,9 +658,6 @@ impl IssueViewer {
         self.sync_error = None;
         self.sync_stop = Arc::new(AtomicBool::new(false));
         self.sync_status = "Syncing…".into();
-        // On the first sync, show issues as they arrive. Later syncs refresh
-        // the results once at the end, so the selection does not jump.
-        let show_as_they_arrive = self.total == 0;
         cx.notify();
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -647,9 +671,7 @@ impl IssueViewer {
         self._sync_task = Some(cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
                 let keep_going = this
-                    .update(cx, |this, cx| {
-                        this.on_sync_msg(msg, show_as_they_arrive, cx)
-                    })
+                    .update(cx, |this, cx| this.on_sync_msg(msg, cx))
                     .is_ok();
                 if !keep_going {
                     break;
@@ -665,13 +687,14 @@ impl IssueViewer {
         }
     }
 
-    fn on_sync_msg(&mut self, msg: SyncMsg, show_as_they_arrive: bool, cx: &mut Context<Self>) {
+    fn on_sync_msg(&mut self, msg: SyncMsg, cx: &mut Context<Self>) {
         match msg {
             SyncMsg::Progress { fetched, total } => {
                 self.sync_progress = (fetched, total);
                 self.sync_wait = None;
-                if show_as_they_arrive && fetched > 0 {
-                    self.search(cx);
+                // Show issues as they arrive, without moving the selection.
+                if fetched > 0 {
+                    self.refresh(cx);
                 }
             }
             SyncMsg::Waiting { seconds } => self.sync_wait = Some(seconds),
@@ -688,7 +711,7 @@ impl IssueViewer {
                     }
                     Ok(outcome) => {
                         self.sync_status = format!(
-                            "Sync complete: {} issues updated",
+                            "Sync complete: {} issues fetched",
                             thousands(outcome.fetched)
                         )
                         .into();
@@ -698,7 +721,7 @@ impl IssueViewer {
                         self.sync_error = Some(e.into());
                     }
                 }
-                self.search(cx);
+                self.refresh(cx);
             }
         }
         cx.notify();
@@ -1863,7 +1886,7 @@ mod ui_tests {
         let send = |ui: &mut Ui, msg: SyncMsg| {
             ui.view.update(ui.cx, |this, cx| {
                 this.syncing = true;
-                this.on_sync_msg(msg, false, cx)
+                this.on_sync_msg(msg, cx)
             });
             ui.settle();
         };
@@ -1930,6 +1953,27 @@ mod ui_tests {
         ui.settle();
         ui.view
             .read_with(ui.cx, |this, _| assert_eq!(this.sync_error, None));
+    }
+
+    #[gpui_kit::test]
+    fn issues_arriving_during_sync_keep_the_selection(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        ui.press("down");
+        ui.press("down");
+        let url = ui.selected_url();
+        ui.view.update(ui.cx, |this, cx| {
+            this.syncing = true;
+            this.on_sync_msg(
+                SyncMsg::Progress {
+                    fetched: 100,
+                    total: Some(500),
+                },
+                cx,
+            )
+        });
+        ui.settle();
+        assert_eq!(ui.selected_url(), url);
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
     }
 
     #[gpui_kit::test]
