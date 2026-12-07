@@ -35,6 +35,19 @@ actions!(
 );
 
 const CONTEXT: &str = "IssueViewer";
+
+/// Release builds from the release workflow set `BACKLOG_VIEWER_RELEASE` at
+/// compile time; every other build (`make run`, `make release`, ...) is a dev build.
+const IS_DEV_BUILD: bool = option_env!("BACKLOG_VIEWER_RELEASE").is_none();
+
+fn version_label() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    if IS_DEV_BUILD {
+        format!("v{version}-dev")
+    } else {
+        format!("v{version}")
+    }
+}
 const ROW_HEIGHT: f32 = 58.;
 
 /// Backlog's brand green, plus darker steps (light mode) and lighter steps
@@ -803,11 +816,33 @@ impl Render for IssueViewer {
                     div()
                         .flex_1()
                         .flex()
-                        .justify_center()
+                        .items_center()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Backlog Issue Viewer"),
+                        .child(div().flex_1())
+                        .child("Backlog Issue Viewer")
+                        // Version at the top right, with a badge on dev builds.
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .justify_end()
+                                .items_center()
+                                .gap_1p5()
+                                .pr_3()
+                                .when(IS_DEV_BUILD, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded_sm()
+                                            .bg(theme.warning)
+                                            .text_color(theme.warning_foreground)
+                                            .child("DEV"),
+                                    )
+                                })
+                                .child(version_label()),
+                        ),
                 ),
             )
             .child(

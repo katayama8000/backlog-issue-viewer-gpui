@@ -69,6 +69,9 @@ Delete the database file to force a full re-sync.
   release's `*macos-arm64.zip` into `/Applications` (`INSTALL_DIR` overrides). Files
   fetched with curl get no quarantine attribute, so Gatekeeper does not block the
   unnotarized app. Keep the asset name ending in `macos-arm64.zip`.
+- The app shows its version at the top right. Only the release workflow builds with
+  `BACKLOG_VIEWER_RELEASE=1`; any other build shows `vX.Y.Z-dev` and a **DEV** badge at
+  the top right.
 
 To release, bump `version` in `Cargo.toml`, commit, then either push a tag:
 
