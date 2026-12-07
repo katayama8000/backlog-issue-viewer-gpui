@@ -16,7 +16,10 @@ use gpui_kit::{
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, hsla,
     prelude::FluentBuilder as _, px, rgb, size, uniform_list,
 };
-use gpui_kit::{FocusHandle, Focusable as _, KeyDownEvent};
+use gpui_kit::{
+    ElementInputHandler, FocusHandle, Focusable as _, InputHandler, Pixels, Point,
+    TextInputConfiguration, UTF16Selection, canvas,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -117,53 +120,56 @@ fn apply_backlog_theme(cx: &mut App) {
     });
 }
 
+/// Key bindings. Bound after the component defaults so these win inside the
+/// search box (e.g. down leaves it instead of moving the caret, tab moves focus
+/// instead of indenting).
+fn bind_keys(cx: &mut App) {
+    // Keyboard focus moves between the search box, the toolbar buttons
+    // and the result list.
+    cx.bind_keys([
+        // Result list.
+        KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(LIST_CONTEXT)),
+        KeyBinding::new("ctrl-p", SelectPrev, Some(LIST_CONTEXT)),
+        KeyBinding::new("ctrl-n", SelectNext, Some(LIST_CONTEXT)),
+        KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
+        KeyBinding::new("escape", FocusSearch, Some(LIST_CONTEXT)),
+        // Search box.
+        KeyBinding::new("down", FocusList, Some("Input")),
+        KeyBinding::new("ctrl-n", FocusList, Some("Input")),
+        // Toolbar buttons (Enter / Space press the focused button).
+        KeyBinding::new("left", ToolbarLeft, Some(TOOLBAR_CONTEXT)),
+        KeyBinding::new("right", ToolbarRight, Some(TOOLBAR_CONTEXT)),
+        KeyBinding::new("down", FocusList, Some(TOOLBAR_CONTEXT)),
+    ]);
+    for ctx in [CONTEXT, "Input"] {
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, Some(ctx)),
+            KeyBinding::new("shift-tab", FocusPrev, Some(ctx)),
+        ]);
+    }
+    cx.bind_keys([
+        KeyBinding::new("cmd-r", SyncNow, None),
+        KeyBinding::new("ctrl-r", SyncNow, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-d", ToggleDarkMode, None),
+        KeyBinding::new("ctrl-shift-d", ToggleDarkMode, None),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-shift-c", CopyUrl, Some(CONTEXT)),
+    ]);
+}
+
 pub fn run() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             apply_backlog_theme(cx);
-            // Bound after the component defaults so that, inside the search
-            // box, up/down move the selection instead of the caret.
-            // Keyboard focus moves between the search box, the toolbar buttons
-            // and the result list. Bound after the component defaults so these
-            // win inside the search box (e.g. down leaves it instead of moving
-            // the caret, tab moves focus instead of indenting).
-            cx.bind_keys([
-                // Result list.
-                KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
-                KeyBinding::new("down", SelectNext, Some(LIST_CONTEXT)),
-                KeyBinding::new("ctrl-p", SelectPrev, Some(LIST_CONTEXT)),
-                KeyBinding::new("ctrl-n", SelectNext, Some(LIST_CONTEXT)),
-                KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
-                KeyBinding::new("escape", FocusSearch, Some(LIST_CONTEXT)),
-                // Search box.
-                KeyBinding::new("down", FocusList, Some("Input")),
-                KeyBinding::new("ctrl-n", FocusList, Some("Input")),
-                // Toolbar buttons (Enter / Space press the focused button).
-                KeyBinding::new("left", ToolbarLeft, Some(TOOLBAR_CONTEXT)),
-                KeyBinding::new("right", ToolbarRight, Some(TOOLBAR_CONTEXT)),
-                KeyBinding::new("down", FocusList, Some(TOOLBAR_CONTEXT)),
-            ]);
-            for ctx in [CONTEXT, "Input"] {
-                cx.bind_keys([
-                    KeyBinding::new("tab", FocusNext, Some(ctx)),
-                    KeyBinding::new("shift-tab", FocusPrev, Some(ctx)),
-                ]);
-            }
-            cx.bind_keys([
-                KeyBinding::new("cmd-r", SyncNow, None),
-                KeyBinding::new("ctrl-r", SyncNow, None),
-                KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("ctrl-,", OpenSettings, None),
-                KeyBinding::new("cmd-shift-d", ToggleDarkMode, None),
-                KeyBinding::new("ctrl-shift-d", ToggleDarkMode, None),
-            ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-shift-c", CopyUrl, Some(CONTEXT)),
-            ]);
+            bind_keys(cx);
             cx.set_menus([
                 Menu {
                     name: "Backlog Issue Viewer".into(),
@@ -238,6 +244,140 @@ pub struct IssueViewer {
     settings_focus: FocusHandle,
 }
 
+/// The search box's text input handler, registered for the result list.
+///
+/// Typing while the list has focus continues the query. Going through the
+/// platform input handler (rather than inserting key events) keeps IME
+/// composition working, e.g. Japanese input. `InputState` itself only accepts
+/// text while its own box has focus, so this reports that it accepts text.
+struct SearchTextInput(ElementInputHandler<InputState>);
+
+impl InputHandler for SearchTextInput {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.0
+            .selected_text_range(ignore_disabled_input, window, cx)
+    }
+
+    fn marked_text_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<std::ops::Range<usize>> {
+        self.0.marked_text_range(window, cx)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.0
+            .text_for_range(range_utf16, adjusted_range, window, cx)
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0
+            .replace_text_in_range(replacement_range, text, window, cx)
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range, window, cx)
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.0.unmark_text(window, cx)
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.0.bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<Bounds<Pixels>> {
+        self.0.selection_bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.0.character_index_for_point(point, window, cx)
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.set_selected_text_range(range_utf16, window, cx)
+    }
+
+    fn element_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.0.element_bounds(window, cx)
+    }
+
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut App) -> Option<usize> {
+        self.0.text_length_utf16(window, cx)
+    }
+
+    fn accepts_text_input(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        true
+    }
+
+    fn text_input_editable_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<std::ops::Range<usize>> {
+        self.0.text_input_editable_range(window, cx)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.0.prefers_ime_for_printable_keys(window, cx)
+    }
+
+    fn text_input_configuration(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> TextInputConfiguration {
+        self.0.text_input_configuration(window, cx)
+    }
+}
+
 /// Where keyboard focus can be, in Tab order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FocusTarget {
@@ -281,6 +421,27 @@ impl FocusTarget {
 
 impl IssueViewer {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let db_path = std::env::var_os("BACKLOG_VIEWER_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config::data_dir().join("issues.sqlite3"));
+        let config = Config::load().map_err(|e| format!("{e:#}"));
+        let appearance = config::load_appearance().map(|dark| {
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        });
+        Self::with_config(config, db_path, appearance, window, cx)
+    }
+
+    fn with_config(
+        config: Result<Config, String>,
+        db_path: PathBuf,
+        appearance: Option<ThemeMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search issues (key, summary, description, attachment names)…")
@@ -288,19 +449,26 @@ impl IssueViewer {
         cx.subscribe_in(
             &input,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => this.search(cx),
-                InputEvent::PressEnter { .. } => this.open_selected(cx),
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    // Text typed while the list has focus lands in the search
+                    // box (see `SearchTextInput`); keep typing there.
+                    if this.list_focus.contains_focused(window, cx) {
+                        this.focus(FocusTarget::Search, window, cx);
+                    }
+                    this.search(cx)
+                }
+                // The selection is hidden while typing, so Enter first moves to
+                // the list to show it; Enter there opens the issue.
+                InputEvent::PressEnter { .. } if !this.hits.is_empty() => {
+                    this.focus(FocusTarget::List, window, cx)
+                }
                 _ => {}
             },
         )
         .detach();
         input.update(cx, |state, cx| state.focus(window, cx));
 
-        let db_path = std::env::var_os("BACKLOG_VIEWER_DB")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| config::data_dir().join("issues.sqlite3"));
-        let config = Config::load().map_err(|e| format!("{e:#}"));
         let mut this = Self {
             input,
             sync_status: match &config {
@@ -318,7 +486,7 @@ impl IssueViewer {
             scroll: UniformListScrollHandle::new(),
             search_task: Task::ready(()),
             search_generation: 0,
-            appearance: None,
+            appearance,
             total: 0,
             syncing: false,
             _sync_task: None,
@@ -327,13 +495,6 @@ impl IssueViewer {
             theme_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
         };
-        this.appearance = config::load_appearance().map(|dark| {
-            if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            }
-        });
         this.apply_appearance(window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.appearance.is_none() {
@@ -670,14 +831,36 @@ impl IssueViewer {
         }
     }
 
-    fn focused_target(&self, window: &Window, cx: &App) -> FocusTarget {
+    /// Which target holds keyboard focus, if any.
+    fn focused_target(&self, window: &Window, cx: &App) -> Option<FocusTarget> {
         FocusTarget::ORDER
             .into_iter()
             .find(|t| self.focus_handle_of(*t, cx).contains_focused(window, cx))
-            .unwrap_or(FocusTarget::Search)
+    }
+
+    /// Tab / Shift-Tab: the next target in `step` direction, skipping the list
+    /// while it is empty. With nothing focused, Tab starts at the search box.
+    fn tab_target(&self, step: isize, window: &Window, cx: &App) -> FocusTarget {
+        let mut target = match self.focused_target(window, cx) {
+            Some(current) => current.step(step),
+            None if step > 0 => FocusTarget::Search,
+            None => FocusTarget::List,
+        };
+        if target == FocusTarget::List && self.hits.is_empty() {
+            target = target.step(step);
+        }
+        target
     }
 
     fn focus(&mut self, target: FocusTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if target == FocusTarget::List {
+            // Typing in the list continues the query, so put the search caret
+            // at the end first.
+            self.input.update(cx, |input, cx| {
+                let end = input.value().len();
+                input.set_selected_range(end..end, cx);
+            });
+        }
         let handle = self.focus_handle_of(target, cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -711,10 +894,7 @@ impl IssueViewer {
         let Some(url) = self.selected_url(cx) else {
             return;
         };
-        if let Err(e) = open::that_detached(&url) {
-            self.sync_status = format!("Could not open {url}: {e}").into();
-            cx.notify();
-        }
+        cx.open_url(&url);
     }
 
     fn copy_url(&mut self, cx: &mut Context<Self>) {
@@ -842,20 +1022,20 @@ impl IssueViewer {
                     this.focus(FocusTarget::List, window, cx);
                 }),
             )
-            .context_menu(|menu, _, _| {
-                menu.menu_with_icon(
-                    "Open in Browser",
-                    IconName::ExternalLink,
-                    Box::new(OpenSelected),
-                )
-                .menu_with_icon("Copy URL", IconName::Copy, Box::new(CopyUrl))
-                .menu("Copy Issue Key", Box::new(CopyIssueKey))
-                .separator()
-                .menu_with_icon(
-                    "Settings…",
-                    IconName::Settings,
-                    Box::new(OpenSettings),
-                )
+            .context_menu({
+                let list_focus = self.list_focus.clone();
+                move |menu, _, _| {
+                    menu.action_context(list_focus.clone())
+                        .menu_with_icon(
+                            "Open in Browser",
+                            IconName::ExternalLink,
+                            Box::new(OpenSelected),
+                        )
+                        .menu_with_icon("Copy URL", IconName::Copy, Box::new(CopyUrl))
+                        .menu("Copy Issue Key", Box::new(CopyIssueKey))
+                        .separator()
+                        .menu_with_icon("Settings…", IconName::Settings, Box::new(OpenSettings))
+                }
             })
             .into_any_element()
     }
@@ -918,33 +1098,26 @@ impl Render for IssueViewer {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                let mut next = this.focused_target(window, cx).step(1);
-                if next == FocusTarget::List && this.hits.is_empty() {
-                    next = next.step(1);
-                }
-                this.focus(next, window, cx);
+                let target = this.tab_target(1, window, cx);
+                this.focus(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
-                let mut prev = this.focused_target(window, cx).step(-1);
-                if prev == FocusTarget::List && this.hits.is_empty() {
-                    prev = prev.step(-1);
-                }
-                this.focus(prev, window, cx);
+                let target = this.tab_target(-1, window, cx);
+                this.focus(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToolbarLeft, window, cx| {
-                let target = this.focused_target(window, cx).toolbar_step(-1);
-                this.focus(target, window, cx);
+                if let Some(current) = this.focused_target(window, cx) {
+                    this.focus(current.toolbar_step(-1), window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToolbarRight, window, cx| {
-                let target = this.focused_target(window, cx).toolbar_step(1);
-                this.focus(target, window, cx);
+                if let Some(current) = this.focused_target(window, cx) {
+                    this.focus(current.toolbar_step(1), window, cx);
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
             )
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
-            .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(cx)))
-            .on_action(cx.listener(|this, _: &CopyIssueKey, _, cx| this.copy_issue_key(cx)))
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.start_sync(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(None, window, cx)
@@ -1005,7 +1178,28 @@ impl Render for IssueViewer {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.input).cleanable(true)),
+                            .relative()
+                            .child(Input::new(&self.input).cleanable(true))
+                            // While the list has focus, text input (including IME
+                            // composition) goes to the search box.
+                            .child({
+                                let list_focus = self.list_focus.clone();
+                                let input = self.input.clone();
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, cx| {
+                                        window.handle_input(
+                                            &list_focus,
+                                            SearchTextInput(ElementInputHandler::new(
+                                                bounds, input,
+                                            )),
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .size_full()
+                            }),
                     )
                     .child(
                         div()
@@ -1076,74 +1270,70 @@ impl Render for IssueViewer {
                         .child(open_settings_button("banner-open-settings")),
                 )
             })
-            .when(count == 0, |d| {
-                let (title, detail): (SharedString, SharedString) =
-                    if let Some(problem) = setup_problem.clone() {
-                        ("Welcome to Backlog Issue Viewer".into(), problem)
-                    } else if self.total == 0 {
-                        (
-                            "No issues yet".into(),
-                            "Press Sync to download your issues from Backlog.".into(),
-                        )
-                    } else {
-                        (
-                            "No matching issues".into(),
-                            "Try fewer or different words.".into(),
-                        )
-                    };
-                d.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .p_6()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(div().text_color(theme.muted_foreground).child(detail))
-                        .when(setup_problem.is_some(), |d| {
-                            d.child(
-                                div()
-                                    .mt_2()
-                                    .child(open_settings_button("empty-open-settings")),
-                            )
-                        }),
-                )
-            })
-            .when(count > 0, |d| {
-                d.child(
-                    div()
-                        .track_focus(&self.list_focus)
-                        .key_context(LIST_CONTEXT)
-                        // Typing while the list is focused goes to the search box.
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            let m = &ev.keystroke.modifiers;
-                            let Some(text) = ev.keystroke.key_char.clone() else {
-                                return;
+            // The list area keeps its focus handle even while empty, so focus
+            // never falls out of the window when a search returns nothing.
+            .child(
+                div()
+                    .track_focus(&self.list_focus)
+                    .key_context(LIST_CONTEXT)
+                    // Issue actions act on the visible selection, so they only
+                    // run while the list (or its context menu) has focus.
+                    .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
+                    .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(cx)))
+                    .on_action(cx.listener(|this, _: &CopyIssueKey, _, cx| this.copy_issue_key(cx)))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(count == 0, |d| {
+                        let (title, detail): (SharedString, SharedString) =
+                            if let Some(problem) = setup_problem.clone() {
+                                ("Welcome to Backlog Issue Viewer".into(), problem)
+                            } else if self.total == 0 {
+                                (
+                                    "No issues yet".into(),
+                                    "Press Sync to download your issues from Backlog.".into(),
+                                )
+                            } else {
+                                (
+                                    "No matching issues".into(),
+                                    "Try fewer or different words.".into(),
+                                )
                             };
-                            if m.platform || m.control || text.chars().any(char::is_control) {
-                                return;
-                            }
-                            this.focus(FocusTarget::Search, window, cx);
-                            this.input
-                                .update(cx, |input, cx| input.insert(text, window, cx));
-                            this.search(cx);
-                            cx.stop_propagation();
-                        }))
-                        .flex_1()
-                        .min_h_0()
-                        .child(
+                        d.child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .p_6()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .child(div().text_color(theme.muted_foreground).child(detail))
+                                .when(setup_problem.is_some(), |d| {
+                                    d.child(
+                                        div()
+                                            .mt_2()
+                                            .child(open_settings_button("empty-open-settings")),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(count > 0, |d| {
+                        d.child(
                             uniform_list("results", count, {
                                 let hits = hits.clone();
                                 cx.processor(
                                     move |this, range: std::ops::Range<usize>, window, cx| {
-                                        let list_focused = this.list_focus.is_focused(window);
+                                        // Includes the row's context menu.
+                                        let list_focused =
+                                            this.list_focus.contains_focused(window, cx);
                                         range
                                             .map(|ix| {
                                                 this.render_row(ix, &hits[ix], list_focused, cx)
@@ -1154,9 +1344,9 @@ impl Render for IssueViewer {
                             })
                             .track_scroll(&self.scroll)
                             .size_full(),
-                        ),
-                )
-            })
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -1196,5 +1386,303 @@ mod tests {
         assert_eq!(Settings.toolbar_step(1), Settings);
         assert_eq!(Search.toolbar_step(-1), Search);
         assert_eq!(FocusTarget::List.toolbar_step(1), FocusTarget::List);
+    }
+}
+
+/// UI tests: a real window on GPUI's headless test platform, driven with key
+/// presses and typed text. OS input methods are not simulated.
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::db;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SPACE: &str = "example.backlog.com";
+
+    /// A throwaway database file, deleted when dropped.
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "backlog-issue-viewer-ui-test-{}-{}.sqlite3",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut conn = db::open(&path).unwrap();
+            let issues: Vec<crate::backlog::Issue> = [
+                (1, "PROJ-1", "Login page is slow"),
+                (2, "PROJ-2", "Login button is misaligned"),
+                (3, "PROJ-3", "Search results are empty"),
+            ]
+            .into_iter()
+            .map(|(id, key, summary)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "issueKey": key, "summary": summary,
+                    "updated": format!("2024-01-0{id}T00:00:00Z"),
+                }))
+                .unwrap()
+            })
+            .collect();
+            db::upsert_issues(&mut conn, &issues).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    struct Ui<'a> {
+        cx: &'a mut TestAppContext,
+        window: AnyWindowHandle,
+        view: Entity<IssueViewer>,
+        _db: TempDb,
+    }
+
+    impl<'a> Ui<'a> {
+        fn open(cx: &'a mut TestAppContext) -> Self {
+            let db = TempDb::new();
+            let db_path = db.0.clone();
+            let (window, view) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                bind_keys(cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1040.), px(720.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                };
+                let (window, view) = gpui_kit::open_window(options, cx, |window, cx| {
+                    let config = Ok(Config {
+                        space: SPACE.into(),
+                        api_key: "test".into(),
+                    });
+                    cx.new(|cx| {
+                        IssueViewer::with_config(
+                            config,
+                            db_path,
+                            Some(ThemeMode::Light),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap();
+                (window, view)
+            });
+            let mut ui = Self {
+                cx,
+                window,
+                view,
+                _db: db,
+            };
+            ui.settle();
+            ui
+        }
+
+        /// Finish background searches and render the result.
+        fn settle(&mut self) {
+            self.cx.run_until_parked();
+            self.cx
+                .update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+
+        fn press(&mut self, key: &str) {
+            self.cx
+                .update_window(self.window, |_, window, cx| window.press(key, cx))
+                .unwrap();
+            self.settle();
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.cx
+                .update_window(self.window, |_, window, cx| window.input(text, cx))
+                .unwrap();
+            self.settle();
+        }
+
+        fn focused(&mut self) -> Option<FocusTarget> {
+            let view = self.view.clone();
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    view.read(cx).focused_target(window, cx)
+                })
+                .unwrap()
+        }
+
+        fn query(&mut self) -> String {
+            self.cx.read(|cx| self.view.read(cx).query(cx))
+        }
+
+        fn selected(&mut self) -> usize {
+            self.cx.read(|cx| self.view.read(cx).selected)
+        }
+
+        fn hit_count(&mut self) -> usize {
+            self.cx.read(|cx| self.view.read(cx).hits.len())
+        }
+
+        fn selected_url(&mut self) -> String {
+            self.cx.read(|cx| {
+                let view = self.view.read(cx);
+                format!(
+                    "https://{SPACE}/view/{}",
+                    view.hits[view.selected].issue_key
+                )
+            })
+        }
+
+        fn clipboard(&mut self) -> Option<String> {
+            self.cx.read_from_clipboard().and_then(|item| item.text())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn arrows_move_between_search_and_list(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        assert_eq!(ui.hit_count(), 3);
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+
+        ui.press("down");
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+        assert_eq!(ui.selected(), 0);
+        ui.press("down");
+        assert_eq!(ui.selected(), 1);
+        ui.press("up");
+        assert_eq!(ui.selected(), 0);
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+
+        ui.press("up");
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+    }
+
+    #[gpui_kit::test]
+    fn tab_and_arrows_reach_every_toolbar_button(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        for expected in [
+            FocusTarget::Sync,
+            FocusTarget::Theme,
+            FocusTarget::Settings,
+            FocusTarget::List,
+            FocusTarget::Search,
+        ] {
+            ui.press("tab");
+            assert_eq!(ui.focused(), Some(expected));
+        }
+        ui.press("shift-tab");
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+        ui.press("escape");
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+
+        ui.press("tab");
+        ui.press("right");
+        assert_eq!(ui.focused(), Some(FocusTarget::Theme));
+        ui.press("left");
+        assert_eq!(ui.focused(), Some(FocusTarget::Sync));
+        ui.press("down");
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_search_shows_the_selection_before_opening(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        // Leave a selection on the second row, then go back to typing.
+        ui.press("down");
+        ui.press("down");
+        ui.press("escape");
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+
+        ui.press("enter");
+        assert_eq!(ui.cx.opened_url(), None);
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+        assert_eq!(ui.selected(), 1);
+
+        ui.press("enter");
+        let url = ui.selected_url();
+        assert_eq!(ui.cx.opened_url(), Some(url));
+    }
+
+    #[gpui_kit::test]
+    fn copy_shortcut_only_acts_on_a_visible_selection(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        ui.press("cmd-shift-c");
+        assert_eq!(ui.clipboard(), None);
+
+        ui.press("down");
+        ui.press("cmd-shift-c");
+        let url = ui.selected_url();
+        assert_eq!(ui.clipboard(), Some(url));
+    }
+
+    #[gpui_kit::test]
+    fn typing_in_the_list_continues_the_query_at_the_end(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        ui.type_text("login");
+        assert_eq!(ui.hit_count(), 2);
+        // Put the caret at the start, as if the user had clicked there.
+        let input = ui.cx.read(|cx| ui.view.read(cx).input.clone());
+        ui.cx
+            .update(|cx| input.update(cx, |input, cx| input.set_selected_range(0..0, cx)));
+
+        ui.press("down");
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+        ui.type_text(" b");
+        assert_eq!(ui.query(), "login b");
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+        assert_eq!(ui.hit_count(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_still_works_after_the_results_disappear(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx);
+        ui.press("down");
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+
+        // A search that matches nothing while the list has focus, e.g. after a
+        // sync or a space change re-ran it.
+        let view = ui.view.clone();
+        ui.cx
+            .update_window(ui.window, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.input
+                        .update(cx, |input, cx| input.set_value("no such issue", window, cx));
+                    this.search(cx);
+                })
+            })
+            .unwrap();
+        ui.settle();
+        assert_eq!(ui.hit_count(), 0);
+        assert_eq!(ui.focused(), Some(FocusTarget::List));
+
+        ui.press("escape");
+        assert_eq!(ui.focused(), Some(FocusTarget::Search));
+        // The empty list is skipped by Tab.
+        ui.press("shift-tab");
+        assert_eq!(ui.focused(), Some(FocusTarget::Settings));
+    }
+
+    #[gpui_kit::test]
+    fn tab_with_nothing_focused_starts_at_search(cx: &mut TestAppContext) {
+        let ui = Ui::open(cx);
+        let view = ui.view.clone();
+        let target = ui
+            .cx
+            .update_window(ui.window, |_, window, cx| {
+                window.blur(cx);
+                view.read(cx).tab_target(1, window, cx)
+            })
+            .unwrap();
+        assert_eq!(target, FocusTarget::Search);
     }
 }
