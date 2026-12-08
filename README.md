@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.svg" width="128" height="128" alt=""></p>
+
 # Backlog Issue Viewer
 
 A fast, local search app for your Backlog issues, built with [GPUI](https://www.gpui.rs/).
